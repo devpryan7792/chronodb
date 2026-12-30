@@ -391,3 +391,28 @@ fn record_header_layout_assumption() {
     assert_eq!(RH_OFF_PAYLOAD_SIZE, 32);
     assert_eq!(RECORD_HEADER_SIZE, 44);
 }
+
+#[test]
+fn corrupt_oversized_payload_len_returns_error_instead_of_oom() {
+    let (_dir, engine) = temp_engine(0);
+    engine.append_at(E, 1_000, b"seed").unwrap();
+
+    // Corrupt the on-disk payload_size field to u32::MAX (4 GiB) on a
+    // spanning-flagged record so read_indexed rejects it before allocating.
+    let rec_at = PAGE_SIZE_U64 + 32;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(engine.path())
+        .unwrap();
+    f.write_all_at(&u32::MAX.to_le_bytes(), rec_at + RH_OFF_PAYLOAD_SIZE as u64)
+        .unwrap();
+    // Set REC_FLAG_CONTINUES_ON_NEXT_PAGE (bit 1) at flags offset 38.
+    f.write_all_at(&(1u16 << 1).to_le_bytes(), rec_at + 38)
+        .unwrap();
+
+    let err = engine
+        .get_as_of(E, 1_000)
+        .expect_err("oversized corrupt payload_size must fail before allocation");
+    assert!(matches!(err, ChronoError::CorruptRecord { .. }), "{err:?}");
+}

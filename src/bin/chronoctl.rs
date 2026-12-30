@@ -184,7 +184,7 @@ fn cmd_recover(args: &[String]) -> ExitCode {
 /// sparse index and resume the engine, then close it again.
 fn recover(path: &Path) -> Result<()> {
     let (engine, report) =
-        Engine::open_with(path, EngineOptions::default(), OpenOptions::default())?;
+        Engine::open_with(path, EngineOptions::default(), OpenOptions { repair: true })?;
     match report.truncated_bytes {
         0 => println!("RECOVER: clean file — no truncation needed"),
         n => println!("RECOVER: Truncated {n} corrupt uncommitted bytes at file tail"),

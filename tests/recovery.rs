@@ -391,7 +391,7 @@ fn a_torn_trailing_page_is_truncated_and_the_prefix_survives() {
     drop(file);
     assert_eq!(file_len(&path), sealed_bytes + PAGE_SIZE_U64);
 
-    let (engine, report) = Engine::open_with(&path, opts(0), OpenOptions::default()).unwrap();
+    let (engine, report) = Engine::open_with(&path, opts(0), OpenOptions { repair: true }).unwrap();
     assert!(!report.clean);
     assert_eq!(
         report.truncated_bytes, PAGE_SIZE_U64,
@@ -442,7 +442,7 @@ fn a_bit_flip_in_the_last_sealed_page_drops_only_that_page() {
     bytes[bit] ^= 0x20;
     fs::write(&path, &bytes).unwrap();
 
-    let (engine, report) = Engine::open_with(&path, opts(0), OpenOptions::default()).unwrap();
+    let (engine, report) = Engine::open_with(&path, opts(0), OpenOptions { repair: true }).unwrap();
     assert!(!report.clean);
     assert_eq!(report.truncated_bytes, PAGE_SIZE_U64);
     assert_eq!(report.last_lsn, keep.max_lsn, "only the damaged page went");
@@ -484,7 +484,7 @@ fn a_partial_page_tail_is_cut_during_recovery() {
     file.sync_all().unwrap();
     drop(file);
 
-    let (engine, report) = Engine::open_with(&path, opts(0), OpenOptions::default()).unwrap();
+    let (engine, report) = Engine::open_with(&path, opts(0), OpenOptions { repair: true }).unwrap();
     assert!(!report.clean);
     assert_eq!(report.truncated_bytes, PAGE_SIZE_U64 - 777);
     assert_eq!(report.data_pages, data_pages - 1);
@@ -529,6 +529,16 @@ fn strict_open_rejects_corruption_without_touching_the_file() {
     fs::write(&path, &bytes).unwrap();
     let len_before = bytes.len() as u64;
 
+    let err = Engine::open(&path, opts(0))
+        .err()
+        .expect("default open must reject a corrupt page without repairing");
+    assert!(
+        matches!(err, ChronoError::PageChecksumMismatch { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes, "file must be untouched");
+    assert_eq!(file_len(&path), len_before);
+
     let err = Engine::open_with(&path, opts(0), OpenOptions { repair: false })
         .err()
         .expect("strict open must reject a corrupt page");
@@ -541,7 +551,7 @@ fn strict_open_rejects_corruption_without_touching_the_file() {
 
     // The repairing open recovers the intact prefix instead: the damaged
     // page is gone, everything before it is intact.
-    let (engine, report) = Engine::open_with(&path, opts(0), OpenOptions::default()).unwrap();
+    let (engine, report) = Engine::open_with(&path, opts(0), OpenOptions { repair: true }).unwrap();
     assert!(!report.clean);
     assert_eq!(report.last_lsn, keep.max_lsn);
     assert_eq!(report.record_count, keep_records);
@@ -593,5 +603,97 @@ fn preallocated_tail_pages_are_reused_after_reopen() {
         engine.get_as_of(E, 1_004).unwrap().unwrap().payload(),
         &[4u8; 128][..]
     );
+    engine.close(true).unwrap();
+}
+
+#[test]
+fn spanning_record_bad_record_crc_repair_cuts_all_orphan_fragments() {
+    use chronodb::storage::file::AlignedBuf;
+    use chronodb::storage::page::{stamp_page_crc, PAGE_HEADER_SIZE, PAGE_SIZE};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+
+    let engine = Engine::create(&path, opts(0)).unwrap();
+    engine.append_at(E, 1_000, b"good-record-1").unwrap();
+    let big = vec![0xABu8; 9_000]; // spans 3 pages (pages 2, 3, 4)
+    engine.append_at(E, 2_000, &big).unwrap();
+    engine.close(true).unwrap();
+
+    let strict_before = inspect(&path);
+    assert_eq!(strict_before.pages.len(), 4);
+    let last_page_idx = strict_before.pages.last().unwrap().page_index;
+
+    // Flip a byte in the final continuation page and re-stamp the page CRC so
+    // only RecordChecksumMismatch catches it at completion time.
+    {
+        let (db, _sb) = DbFile::open(&path).unwrap();
+        let mut buf = AlignedBuf::zeroed(PAGE_SIZE, PAGE_SIZE).unwrap();
+        db.read_page(last_page_idx, &mut buf).unwrap();
+        buf.as_mut_slice()[PAGE_HEADER_SIZE + 10] ^= 0xFF;
+        let arr: &mut [u8; PAGE_SIZE] = buf.as_mut_slice().try_into().unwrap();
+        stamp_page_crc(arr);
+        db.write_pages(last_page_idx, &buf, 1).unwrap();
+        db.sync_all().unwrap();
+    }
+
+    let (engine, rep) = Engine::open_with(&path, opts(0), OpenOptions { repair: true }).unwrap();
+    assert!(!rep.clean);
+    assert_eq!(rep.record_count, 1);
+    assert_eq!(rep.last_lsn, 1);
+    assert_eq!(
+        rep.data_pages, 1,
+        "orphan fragment pages of the corrupt spanning record must be dropped"
+    );
+    assert_eq!(rep.truncated_bytes, 3 * PAGE_SIZE_U64);
+    assert_eq!(file_len(&path), 2 * PAGE_SIZE_U64);
+    assert_eq!(engine.append_at(E, 3_000, b"after-repair").unwrap(), 2);
+    engine.close(true).unwrap();
+
+    // Strict reopen must succeed with contiguous LSNs 1..=2.
+    let (engine, rep2) = Engine::open_with(&path, opts(0), OpenOptions::default()).unwrap();
+    assert!(rep2.clean);
+    assert_eq!(rep2.record_count, 2);
+    assert_eq!(rep2.last_lsn, 2);
+    assert_eq!(engine.get_latest(E).unwrap().unwrap().payload(), b"after-repair");
+    engine.close(true).unwrap();
+}
+
+#[test]
+fn nonzero_page_after_zero_page_is_repaired_when_repair_is_true() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+
+    let engine = Engine::create(&path, opts(10)).unwrap();
+    engine.append_at(E, 1_000, b"rec1").unwrap();
+    engine.close(true).unwrap();
+
+    // Corrupt page 5 while pages 2, 3, 4 remain zero free space.
+    let f = FsOpenOptions::new().write(true).open(&path).unwrap();
+    f.write_all_at(&[0xDEu8; 64], 5 * PAGE_SIZE_U64).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+
+    // Strict open must still reject the hole.
+    let err = Engine::open_with(&path, opts(10), OpenOptions { repair: false })
+        .err()
+        .expect("strict open must reject non-zero page after zero page");
+    assert!(matches!(err, ChronoError::CorruptPage { page_index: 5, .. }));
+
+    // Repair open must truncate at page 5 and keep the valid prefix + free tail.
+    let (engine, rep) = Engine::open_with(&path, opts(10), OpenOptions { repair: true }).unwrap();
+    assert!(!rep.clean);
+    assert_eq!(rep.record_count, 1);
+    assert_eq!(rep.data_pages, 1);
+    assert_eq!(rep.free_tail_pages, 3, "pages 2, 3, 4 remain free");
+    assert_eq!(rep.truncated_bytes, 5 * PAGE_SIZE_U64);
+    assert_eq!(file_len(&path), 5 * PAGE_SIZE_U64);
+    engine.close(true).unwrap();
+
+    // Strict reopen must now succeed cleanly.
+    let (engine, rep2) = Engine::open_with(&path, opts(10), OpenOptions::default()).unwrap();
+    assert!(rep2.clean);
+    assert_eq!(rep2.record_count, 1);
+    assert_eq!(rep2.free_tail_pages, 3);
     engine.close(true).unwrap();
 }

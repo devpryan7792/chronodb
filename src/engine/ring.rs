@@ -312,8 +312,8 @@ struct AckSlot {
     lsn: AtomicU64,
     state: AtomicU32,
     err: AtomicU32,
-    aux: AtomicU32,
-    aux2: AtomicU32,
+    aux: AtomicU64,
+    aux2: AtomicU64,
 }
 
 impl AckSlot {
@@ -322,8 +322,8 @@ impl AckSlot {
             lsn: AtomicU64::new(0),
             state: AtomicU32::new(ACK_DONE),
             err: AtomicU32::new(0),
-            aux: AtomicU32::new(0),
-            aux2: AtomicU32::new(0),
+            aux: AtomicU64::new(0),
+            aux2: AtomicU64::new(0),
         }
     }
 
@@ -337,7 +337,7 @@ impl AckSlot {
     }
 
     /// Completes the slot. `Err((err, aux, aux2))` becomes ACK_FAILED.
-    fn complete(&self, outcome: Result<u64, (u32, u32, u32)>) {
+    fn complete(&self, outcome: Result<u64, (u32, u64, u64)>) {
         match outcome {
             Ok(lsn) => {
                 self.lsn.store(lsn, Ordering::Relaxed);
@@ -353,15 +353,15 @@ impl AckSlot {
         }
     }
 
-    fn map_code(code: u32, aux: u32, aux2: u32) -> ChronoError {
+    fn map_code(code: u32, aux: u64, aux2: u64) -> ChronoError {
         match code {
             ERR_TOO_LARGE => ChronoError::RecordTooLarge {
                 size: aux as usize,
                 max: aux2 as usize,
             },
             ERR_NON_MONOTONIC_TS => ChronoError::NonMonotonicTimestamp {
-                previous: aux2 as u64,
-                current: aux as u64,
+                previous: aux2,
+                current: aux,
             },
             ERR_IO => ChronoError::WriterFailed(
                 "the writer worker hit an i/o error and stopped".to_string(),
@@ -389,7 +389,8 @@ pub enum Durability {
 /// Tunables of the write channel.
 #[derive(Clone, Copy, Debug)]
 pub struct ChannelOptions {
-    /// Ring capacity in bytes (power-of-two rounded). Default 1 MiB.
+    /// Ring capacity in bytes (power-of-two rounded). Default 2 MiB so a full
+    /// 1 MiB payload plus its 48-byte ring framing always fits cleanly.
     pub ring_capacity: usize,
     /// Ack slab size (power-of-two rounded, ≥ 64 slots). Default 8192.
     pub ack_slab: usize,
@@ -404,7 +405,7 @@ pub struct ChannelOptions {
 impl Default for ChannelOptions {
     fn default() -> Self {
         Self {
-            ring_capacity: 1 << 20,
+            ring_capacity: 2 << 20,
             ack_slab: 8192,
             max_batch_records: 4096,
             durability: Durability::PerBatch,
@@ -415,7 +416,7 @@ impl Default for ChannelOptions {
 }
 
 /// Outcome carried by the worker into a slab slot.
-type AckOutcome = Result<u64, (u32, u32, u32)>;
+type AckOutcome = Result<u64, (u32, u64, u64)>;
 
 /// Shared channel state: ring + ack slab + cursors + wait queues.
 pub struct Chain {
@@ -425,6 +426,9 @@ pub struct Chain {
     ack_cursor: AtomicUsize,
     /// Upper bound of data frames handled per worker iteration.
     max_batch_records: usize,
+    /// Configured maximum record payload bytes (validated before `last_ts`
+    /// mutation so rejected records never poison timestamps).
+    max_record_payload: usize,
 
     /// Serialises ring writes (single-producer reconstruction).
     submit_lock: Mutex<()>,
@@ -484,6 +488,7 @@ impl Chain {
             slab_mask: slab_len - 1,
             ack_cursor: AtomicUsize::new(0),
             max_batch_records: opts.max_batch_records,
+            max_record_payload: opts.writer.max_record_payload,
             submit_lock: Mutex::new(()),
             space_lock: Mutex::new(()),
             space_cv: Condvar::new(),
@@ -554,19 +559,26 @@ impl Chain {
 
     // -- clock ----------------------------------------------------------------
 
-    /// Engine-monotonic clamp: `max(wall_now, last + 1)`.
+    /// Computes the next strictly monotonic wall-clock timestamp without
+    /// mutating `last_ts`. Caller must commit it with `commit_time(ts)` only
+    /// after the frame is accepted.
     #[inline]
-    fn stamp_time_next(&self, wall_now: u64) -> u64 {
+    fn peek_time_next(&self, wall_now: u64) -> Result<u64> {
         let prev = self.last_ts.load(Ordering::Acquire);
-        let ts = if wall_now > prev { wall_now } else { prev + 1 };
-        self.last_ts.store(ts, Ordering::Release);
-        ts
+        if wall_now > prev {
+            Ok(wall_now)
+        } else {
+            prev.checked_add(1)
+                .ok_or(ChronoError::NonMonotonicTimestamp {
+                    previous: prev,
+                    current: prev,
+                })
+        }
     }
 
-    /// Caller-provided timestamp; must be strictly greater than every
-    /// timestamp already committed to this engine.
+    /// Validates an explicit timestamp without mutating `last_ts`.
     #[inline]
-    fn stamp_time_exact(&self, ts: u64) -> Result<u64> {
+    fn validate_time_exact(&self, ts: u64) -> Result<u64> {
         let prev = self.last_ts.load(Ordering::Acquire);
         if ts <= prev {
             return Err(ChronoError::NonMonotonicTimestamp {
@@ -574,7 +586,55 @@ impl Chain {
                 current: ts,
             });
         }
+        Ok(ts)
+    }
+
+    #[inline]
+    fn commit_time(&self, ts: u64) {
         self.last_ts.store(ts, Ordering::Release);
+    }
+
+    /// Validates a payload against both the writer payload cap and the ring
+    /// frame capacity before mutating any state.
+    #[inline]
+    fn validate_payload_size(&self, payload_len: usize) -> Result<()> {
+        if payload_len > self.max_record_payload {
+            return Err(ChronoError::RecordTooLarge {
+                size: payload_len,
+                max: self.max_record_payload,
+            });
+        }
+        let wire_len = RecordFrame::WIRE_HEADER + payload_len;
+        let frame_bytes = SpscRing::frame_bytes(wire_len);
+        if frame_bytes > self.ring.capacity() {
+            let max_payload = self
+                .ring
+                .capacity()
+                .saturating_sub(SpscRing::frame_bytes(RecordFrame::WIRE_HEADER));
+            return Err(ChronoError::RecordTooLarge {
+                size: payload_len,
+                max: max_payload,
+            });
+        }
+        Ok(())
+    }
+
+    /// Engine-monotonic clamp: `max(wall_now, last + 1)`.
+    #[cfg(test)]
+    #[inline]
+    fn stamp_time_next(&self, wall_now: u64) -> u64 {
+        let ts = self.peek_time_next(wall_now).expect("timestamp overflow");
+        self.commit_time(ts);
+        ts
+    }
+
+    /// Caller-provided timestamp; must be strictly greater than every
+    /// timestamp already committed to this engine.
+    #[cfg(test)]
+    #[inline]
+    fn stamp_time_exact(&self, ts: u64) -> Result<u64> {
+        let ts = self.validate_time_exact(ts)?;
+        self.commit_time(ts);
         Ok(ts)
     }
 
@@ -652,9 +712,12 @@ impl Chain {
         if self.is_closed() {
             return Err(self.closed_failure());
         }
+        // Validate payload size and timestamp BEFORE allocating a ticket or
+        // mutating `last_ts`, so rejected appends never poison engine state.
+        self.validate_payload_size(payload.len())?;
         let ts = match ts {
-            Some(explicit) => self.stamp_time_exact(explicit)?,
-            None => self.stamp_time_next(now_ns()),
+            Some(explicit) => self.validate_time_exact(explicit)?,
+            None => self.peek_time_next(now_ns())?,
         };
         let ticket = self.take_ticket()?;
         let frame = RecordFrame {
@@ -671,6 +734,7 @@ impl Chain {
             self.slab[ticket].complete(Err((ERR_CLOSED, 0, 0)));
             return Err(e);
         }
+        self.commit_time(ts);
         drop(guard);
         drop(body);
         // Wake the worker: without this its next drain would wait out the
@@ -691,16 +755,65 @@ impl Chain {
         Ok(lsns)
     }
 
-    /// One atomic chunk: records + BATCH_END under a single submit lock.
+    /// One atomic chunk: pre-validates every item before mutating the ring
+    /// or `last_ts`, then pushes records + `BATCH_END` under a single submit
+    /// lock. When the whole chunk fits in the ring capacity, it also waits
+    /// for enough contiguous ring space upfront so the entire chunk publishes
+    /// without partial-batch commits.
     fn submit_batch_chunk(&self, chunk: &[(u128, &[u8])]) -> Result<Vec<u64>> {
         let guard = self.submit_lock.lock();
         if self.is_closed() {
             return Err(self.closed_failure());
         }
+        let mut total_bytes = SpscRing::frame_bytes(0); // BATCH_END
+        for &(_, payload) in chunk {
+            self.validate_payload_size(payload.len())?;
+            total_bytes = total_bytes.saturating_add(SpscRing::frame_bytes(
+                RecordFrame::WIRE_HEADER + payload.len(),
+            ));
+        }
+        // Reserve full ring space before pushing record 0 when the chunk can
+        // fit simultaneously in the ring.
+        if total_bytes <= self.ring.capacity() {
+            while self.ring.available() < total_bytes {
+                if self.is_closed() || self.worker_done() {
+                    return Err(self.closed_failure());
+                }
+                let mut sg = self.space_lock.lock();
+                self.space_cv.wait_for(&mut sg, Duration::from_millis(10));
+            }
+        }
         let mut tickets = Vec::with_capacity(chunk.len());
+        let mut committed_any = false;
         for (entity_id, payload) in chunk {
-            let ts = self.stamp_time_next(now_ns());
-            let ticket = self.take_ticket()?;
+            let ts = match self.peek_time_next(now_ns()) {
+                Ok(t) => t,
+                Err(e) => {
+                    if committed_any {
+                        let _ = self.push_frame(frame::BATCH_END, &[]);
+                        drop(guard);
+                        self.notify_wake();
+                        for t in tickets {
+                            let _ = self.wait_ack(t);
+                        }
+                    }
+                    return Err(e);
+                }
+            };
+            let ticket = match self.take_ticket() {
+                Ok(t) => t,
+                Err(e) => {
+                    if committed_any {
+                        let _ = self.push_frame(frame::BATCH_END, &[]);
+                        drop(guard);
+                        self.notify_wake();
+                        for t in tickets {
+                            let _ = self.wait_ack(t);
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             let frame = RecordFrame {
                 ticket: ticket as u64,
                 timestamp_ns: ts,
@@ -713,13 +826,24 @@ impl Chain {
             frame.encode_into(&mut body);
             if let Err(e) = self.push_frame(frame::RECORD, &body) {
                 self.slab[ticket].complete(Err((ERR_CLOSED, 0, 0)));
+                if committed_any {
+                    drop(guard);
+                    self.notify_wake();
+                    for t in tickets {
+                        let _ = self.wait_ack(t);
+                    }
+                }
                 return Err(e);
             }
+            self.commit_time(ts);
+            committed_any = true;
             tickets.push(ticket);
         }
         if let Err(e) = self.push_frame(frame::BATCH_END, &[]) {
+            drop(guard);
+            self.notify_wake();
             for t in &tickets {
-                self.slab[*t].complete(Err((ERR_CLOSED, 0, 0)));
+                let _ = self.wait_ack(*t);
             }
             return Err(e);
         }
@@ -846,7 +970,7 @@ struct Handled {
     ticket: usize,
     entity_id: u128,
     timestamp_ns: u64,
-    outcome: Result<AppendOutcome, (u32, u32, u32)>,
+    outcome: Result<AppendOutcome, (u32, u64, u64)>,
 }
 
 /// Spawns the single-writer thread. Takes ownership of the [`PageWriter`].
@@ -895,11 +1019,11 @@ fn worker_loop(chain: Arc<Chain>, mut writer: PageWriter, opts: ChannelOptions, 
                         Err(e) => {
                             // Per-record rejections keep the engine alive.
                             if let ChronoError::RecordTooLarge { size, max } = e {
-                                Err((ERR_TOO_LARGE, size as u32, max as u32))
+                                Err((ERR_TOO_LARGE, size as u64, max as u64))
                             } else if let ChronoError::NonMonotonicTimestamp { previous, current } =
                                 e
                             {
-                                Err((ERR_NON_MONOTONIC_TS, current as u32, previous as u32))
+                                Err((ERR_NON_MONOTONIC_TS, current, previous))
                             } else {
                                 // Pack/I/O failure is fatal for the engine.
                                 return Err(e);
@@ -1031,13 +1155,12 @@ fn worker_loop(chain: Arc<Chain>, mut writer: PageWriter, opts: ChannelOptions, 
     // ---- finalisation --------------------------------------------------------
     match fatal {
         Some(e) => {
-            // Everything packed but undrained content stops here: pages stay
-            // on disk up to the last committed page; recovery (Phase 4) will
-            // rebuild the exact prefix.
+            // Best-effort flush of already-packed pages; only publish the
+            // LSN that actually reached the file (never un-flushed state).
             let _ = writer.flush();
             chain
                 .committed_lsn
-                .store(writer.last_assigned_lsn(), Ordering::Release);
+                .store(writer.written_lsn(), Ordering::Release);
             chain.store_failure(e);
         }
         None => {
@@ -1217,6 +1340,16 @@ mod tests {
                 current: 7,
                 previous: 3
             }
+        ));
+        // Full 64-bit nanosecond timestamps must not truncate to u32.
+        let big_prev: u64 = 1_792_317_600_000_000_000;
+        let big_curr: u64 = 1_792_317_599_000_000_000;
+        assert!(matches!(
+            AckSlot::map_code(ERR_NON_MONOTONIC_TS, big_curr, big_prev),
+            ChronoError::NonMonotonicTimestamp {
+                current,
+                previous,
+            } if current == big_curr && previous == big_prev
         ));
         assert!(matches!(
             AckSlot::map_code(ERR_IO, 0, 0),

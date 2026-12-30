@@ -441,3 +441,62 @@ fn all_zero_region_after_valid_pages_is_free_space_not_corruption() {
     assert_eq!(report.pages.len(), 1);
     assert_eq!(report.free_tail_pages, 30);
 }
+
+#[test]
+fn scanner_truncate_on_visitor_error_returns_page_index_not_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, db) = fresh_db(&dir, 0);
+    let mut w = writer_for(db);
+    // Write 10 single-record pages.
+    let payload = vec![0x33u8; 3000];
+    for i in 1..=10u64 {
+        w.append(StagedRecord::new(i as u128, i * 10, &payload))
+            .unwrap();
+    }
+    w.sync().unwrap();
+    drop(w);
+
+    let (db2, _sb) = DbFile::open(&path).unwrap();
+    let mut visited = Vec::new();
+    let report = scan_and_validate(&db2, true, |rec| {
+        if rec.lsn() == 9 {
+            return Err(ChronoError::CorruptRecord {
+                offset: 0,
+                reason: "injected visitor error".to_string(),
+            });
+        }
+        visited.push(rec.lsn());
+        Ok(())
+    })
+    .unwrap();
+
+    // Must stop cleanly at page 9 (truncating pages 9..=10) without
+    // jumping backwards or re-visiting earlier pages.
+    assert_eq!(visited, (1..=8).collect::<Vec<u64>>());
+    assert_eq!(report.truncated_bytes, Some(2 * PAGE_SIZE_U64));
+    assert_eq!(report.pages.len(), 8);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 9 * PAGE_SIZE_U64);
+}
+
+#[test]
+fn preallocate_rejects_overflow_and_off_t_max_without_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_path, mut db) = fresh_db(&dir, 0);
+
+    let err = db
+        .preallocate(u64::MAX)
+        .expect_err("u64::MAX pages must return InvalidInput error");
+    match err {
+        ChronoError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput),
+        other => panic!("expected InvalidInput Io error, got {other:?}"),
+    }
+
+    let exceeds_off_t = (i64::MAX as u64 / PAGE_SIZE_U64) + 1;
+    let err = db
+        .preallocate(exceeds_off_t)
+        .expect_err("size > off_t::MAX must return InvalidInput error");
+    match err {
+        ChronoError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput),
+        other => panic!("expected InvalidInput Io error, got {other:?}"),
+    }
+}

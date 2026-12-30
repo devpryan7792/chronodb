@@ -112,7 +112,9 @@ fn crash_child_writer() {
     };
     let path = PathBuf::from(db);
     let engine = if path.exists() {
-        Engine::open(&path, opts()).expect("child: recovery open")
+        Engine::open_with(&path, opts(), OpenOptions { repair: true })
+            .expect("child: recovery open")
+            .0
     } else {
         Engine::create(&path, opts()).expect("child: create")
     };
@@ -190,7 +192,7 @@ fn sigkill_never_loses_acknowledged_records() {
         assert!(stderr.is_empty(), "round {round}: child stderr: {stderr}");
 
         // --- recover and verify -------------------------------------------
-        let (engine, report) = Engine::open_with(&path, opts(), OpenOptions::default())
+        let (engine, report) = Engine::open_with(&path, opts(), OpenOptions { repair: true })
             .unwrap_or_else(|e| panic!("round {round}: recovery failed: {e:?}"));
         let records = recovered(&engine);
         let context = format!("round {round}");
@@ -315,7 +317,7 @@ fn randomized_tail_damage_recovery_is_sound() {
 
         // Recovery must succeed and be sound: a byte-exact prefix of the
         // original records, nothing invented, nothing reordered.
-        let (engine, report) = Engine::open_with(&path, opts(), OpenOptions::default())
+        let (engine, report) = Engine::open_with(&path, opts(), OpenOptions { repair: true })
             .unwrap_or_else(|e| panic!("case {case}: recovery failed: {e:?}"));
         let records = recovered(&engine);
         let context = format!("case {case}");
@@ -393,7 +395,7 @@ fn an_in_flight_spanning_record_is_cut_with_its_pages() {
     file.sync_all().unwrap();
     drop(file);
 
-    let (engine, report) = Engine::open_with(&path, opts(), OpenOptions::default()).unwrap();
+    let (engine, report) = Engine::open_with(&path, opts(), OpenOptions { repair: true }).unwrap();
     assert!(!report.clean);
     assert_eq!(
         report.truncated_bytes, PAGE_SIZE_U64,

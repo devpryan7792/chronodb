@@ -246,7 +246,9 @@ impl DbFile {
             // O_DIRECT alignment tax, but all data pages do.
             db.reopen(true)?;
         }
+        lock_exclusive(&db.file, path)?;
         db.sync_all()?; // durable: superblock + file size before any appends
+        sync_parent_dir(path)?; // durable: directory entry survives power loss
         Ok((db, sb))
     }
 
@@ -301,7 +303,7 @@ impl DbFile {
         let mut o = OpenOptions::new();
         o.read(true)
             .write(true)
-            .custom_flags(if direct { O_DIRECT } else { 0 });
+            .custom_flags(if direct { libc::O_DIRECT } else { 0 });
         let f = o.open(&self.path)?;
         self.file = f;
         self.direct_io = direct;
@@ -341,13 +343,24 @@ impl DbFile {
     pub fn preallocate(&mut self, pages: u64) -> Result<u64> {
         let bytes = pages
             .checked_mul(crate::storage::page::PAGE_SIZE_U64)
-            .expect("preallocation size overflow");
+            .ok_or_else(|| {
+                ChronoError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("preallocation size overflow for {pages} pages"),
+                ))
+            })?;
+        let bytes_off_t = libc::off_t::try_from(bytes).map_err(|_| {
+            ChronoError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("preallocation size {bytes} exceeds off_t::MAX"),
+            ))
+        })?;
         if bytes == 0 {
             self.alloc_mode = AllocMode::None;
             return Ok(0);
         }
         let fd = self.file.as_raw_fd();
-        let rc = unsafe { libc::posix_fallocate(fd, 0, bytes as libc::off_t) };
+        let rc = unsafe { libc::posix_fallocate(fd, 0, bytes_off_t) };
         if rc == 0 {
             self.sync_all()?; // persist the grown size
             self.alloc_mode = AllocMode::Fallocate;
@@ -477,8 +490,35 @@ impl DbFile {
     }
 }
 
-/// `O_DIRECT` constant (Linux x86_64/aarch64 value, mirrored by libc).
-const O_DIRECT: i32 = 0o40000;
+/// Syncs the parent directory of `path` so a newly created database entry
+/// survives power loss on POSIX filesystems (ext4/XFS/btrfs).
+fn sync_parent_dir(path: &Path) -> Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir = File::open(parent)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+fn lock_exclusive(file: &File, path: &Path) -> Result<()> {
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Err(ChronoError::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "database {} is already locked by another writer",
+                    path.display()
+                ),
+            )));
+        }
+        return Err(ChronoError::Io(err));
+    }
+    Ok(())
+}
 
 fn open_validated(path: &Path, read_only: bool, direct: bool) -> Result<(File, Superblock)> {
     let mut o = OpenOptions::new();
@@ -486,10 +526,13 @@ fn open_validated(path: &Path, read_only: bool, direct: bool) -> Result<(File, S
     if !read_only {
         o.write(true);
         if direct {
-            o.custom_flags(O_DIRECT);
+            o.custom_flags(libc::O_DIRECT);
         }
     }
     let file = o.open(path)?;
+    if !read_only {
+        lock_exclusive(&file, path)?;
+    }
     let mut sb_page = AlignedBuf::zeroed(PAGE_SIZE, PAGE_SIZE)?;
     let mut pos = 0usize;
     while pos < PAGE_SIZE {

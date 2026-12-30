@@ -4,7 +4,7 @@
 //! 1. walk pages `1..` of the file (page 0 is the superblock),
 //! 2. verify every page CRC32-C plus the header invariants
 //!    (`page_epoch == page index`, `prev_page_lsn` continuity, strictly
-//!    contiguous LSNs, non-decreasing timestamps, zero-padded tails,
+//!    contiguous LSNs, strictly increasing timestamps, zero-padded tails,
 //!    `record_count` matching),
 //! 3. stream records — records fully inside one page are borrowed
 //!    **zero-copy** out of the page buffer; a record that spans pages is
@@ -143,7 +143,7 @@ where
         page: AlignedBuf::zeroed(PAGE_SIZE, PAGE_SIZE)?,
         span_payload: Vec::new(),
         next_lsn: 1,
-        last_ts: 0,
+        last_ts: None,
         prev_touched: 0,
         first_completed: None,
         last_completed: None,
@@ -180,7 +180,7 @@ struct ScanJob<'a, F: FnMut(RecordView<'_>) -> Result<()>> {
     /// Reassembly buffer for records that span pages (empty otherwise).
     span_payload: Vec<u8>,
     next_lsn: u64,
-    last_ts: u64,
+    last_ts: Option<u64>,
     prev_touched: u64,
     /// First/last LSN of *completed* records, tracked at the visit sites so
     /// the report never counts an in-flight record's fragment pages.
@@ -205,9 +205,10 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                 report.free_tail_pages = self.file_pages - page_iter;
                 for p in (page_iter + 1)..self.file_pages {
                     if !self.load_is_zero_page(p)? {
-                        return Err(
-                            self.corrupt(p, "non-zero page located after a zero (free) page")
-                        );
+                        let e = self.corrupt(p, "non-zero page located after a zero (free) page");
+                        self.decide(p, e, &mut report)?;
+                        report.free_tail_pages = self.file_pages - page_iter;
+                        break;
                     }
                 }
                 break;
@@ -291,15 +292,16 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
     }
 
     /// Cuts the file back to `bad_page` pages (keep `0..bad_page`), reports
-    /// the byte count removed, and returns the new page count. When a record
-    /// is in flight its first fragment's page also goes — the kept prefix
-    /// must contain completed records only.
+    /// the byte count removed in `report`, and returns the new page count
+    /// (`keep`). When a record is in flight its first fragment's page also
+    /// goes — the kept prefix must contain completed records only.
     fn truncate_from(&mut self, bad_page: u64, report: &mut ScanReport) -> Result<u64> {
         let keep = match &self.pending {
             Some(p) => bad_page.min(p.start_page),
             None => bad_page,
         };
-        self.cut_to(keep, report)
+        self.cut_to(keep, report)?;
+        Ok(keep)
     }
 
     /// Truncate-or-propagate shortcut shared by all corruption sites.
@@ -387,7 +389,9 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                 let e = ChronoError::RecordChecksumMismatch {
                     lsn: pending.header.lsn,
                 };
-                return self.decide(page_index, e, report);
+                // `self.pending` was just taken above, so pass `pending.start_page`
+                // directly so repair cuts all orphan fragments of the record.
+                return self.decide(pending.start_page, e, report);
             }
             let pages_spanned = page_index - pending.start_page + 1;
             let view = RecordView {
@@ -408,7 +412,7 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
             // Page filled up entirely mid-record; only page bookkeeping left.
             // The consumed continuation chunk is this page's one fragment.
             fragments += 1;
-            return self.finish_page(page_index, header, fragments, used, page_max_lsn, report);
+            return self.commit_page(page_index, header, fragments, used, page_max_lsn, report);
         }
 
         // --- 2. fresh records ===============================================
@@ -434,12 +438,14 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                 };
                 return self.decide(page_index, e, report);
             }
-            if rec.timestamp_ns < self.last_ts {
-                let e = ChronoError::NonMonotonicTimestamp {
-                    previous: self.last_ts,
-                    current: rec.timestamp_ns,
-                };
-                return self.decide(page_index, e, report);
+            if let Some(prev_ts) = self.last_ts {
+                if rec.timestamp_ns <= prev_ts {
+                    let e = ChronoError::NonMonotonicTimestamp {
+                        previous: prev_ts,
+                        current: rec.timestamp_ns,
+                    };
+                    return self.decide(page_index, e, report);
+                }
             }
 
             let payload_size = rec.payload_size();
@@ -468,7 +474,7 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                     pages_spanned: 1,
                 };
                 self.next_lsn = rec.lsn + 1;
-                self.last_ts = rec.timestamp_ns;
+                self.last_ts = Some(rec.timestamp_ns);
                 self.records += 1;
                 if self.first_completed.is_none() {
                     self.first_completed = Some(view.lsn());
@@ -511,11 +517,11 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                 used = off + RECORD_HEADER_SIZE + take;
                 page_max_lsn = rec.lsn;
                 self.next_lsn = rec.lsn + 1;
-                self.last_ts = rec.timestamp_ns;
+                self.last_ts = Some(rec.timestamp_ns);
                 // Not a completed record yet: it only completes when its
                 // continuation pages are all consumed.
                 // The page is fully occupied by the first fragment.
-                return self.finish_page(page_index, header, fragments, used, page_max_lsn, report);
+                return self.commit_page(page_index, header, fragments, used, page_max_lsn, report);
             }
         }
 
@@ -536,45 +542,6 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
 
     /// Shared page bookkeeping used for both "record ends then page closes"
     /// and "page ends mid-record".
-    fn finish_page(
-        &mut self,
-        page_index: u64,
-        header: PageHeader,
-        fragments: u16,
-        used: usize,
-        page_max_lsn: u64,
-        report: &mut ScanReport,
-    ) -> Result<()> {
-        // The zero-fill check is skipped here only when the page is exactly
-        // full (mid-record); a page closed with slack was checked by the
-        // caller before entering this fn.
-        if header.record_count != fragments {
-            let e = self.corrupt(
-                page_index,
-                format!(
-                    "record_count {} disagrees with the parsed fragment count {}",
-                    header.record_count, fragments
-                ),
-            );
-            return self.decide(page_index, e, report);
-        }
-        if header.flags & PAGE_FLAG_CLOSED == 0 {
-            let e = self.corrupt(page_index, "on-disk page is not marked PAGE_FLAG_CLOSED");
-            return self.decide(page_index, e, report);
-        }
-        report.pages.push(PageInfo {
-            page_index,
-            page_epoch: header.page_epoch,
-            prev_page_lsn: header.prev_page_lsn,
-            record_count: header.record_count,
-            flags: header.flags,
-            used_bytes: used,
-            max_lsn: page_max_lsn,
-        });
-        self.prev_touched = page_max_lsn;
-        Ok(())
-    }
-
     fn commit_page(
         &mut self,
         page_index: u64,
@@ -584,7 +551,6 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
         page_max_lsn: u64,
         report: &mut ScanReport,
     ) -> Result<()> {
-        // when the record completes mid-page it leaves zero padding behind
         if header.record_count != fragments {
             let e = self.corrupt(
                 page_index,

@@ -122,6 +122,15 @@ impl Engine {
             .ok_or_else(|| unmapped("record header"))?;
         let header = RecordHeader::decode(head)?;
         let payload_len = header.payload_size();
+        if payload_len > self.max_record_payload {
+            return Err(ChronoError::CorruptRecord {
+                offset: entry.file_offset,
+                reason: format!(
+                    "record payload size {payload_len} exceeds engine limit {}",
+                    self.max_record_payload
+                ),
+            });
+        }
 
         if header.flags & REC_FLAG_CONTINUES_ON_NEXT_PAGE == 0 {
             // Single-fragment record: header and payload are contiguous in

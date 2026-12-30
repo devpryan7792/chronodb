@@ -364,3 +364,112 @@ fn drop_without_close_finalises_durably() {
     assert_eq!(count, 5);
     assert!(rows.iter().all(|r| r.2 == b"dropped"));
 }
+
+#[test]
+fn exact_max_payload_succeeds_under_default_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, engine) = open_engine(&dir, "max_payload.cdb", EngineOptions::default());
+
+    let max = vec![0x42u8; 1 << 20];
+    assert_eq!(engine.append_at(7, 1_000, &max).unwrap(), 1);
+    let rec = engine.get_latest(7).unwrap().unwrap();
+    assert_eq!(rec.payload().len(), 1 << 20);
+    assert_eq!(rec.payload(), max.as_slice());
+    engine.close(true).unwrap();
+
+    let (count, rows) = scan(&path);
+    assert_eq!(count, 1);
+    assert_eq!(rows[0].2.len(), 1 << 20);
+}
+
+#[test]
+fn rejected_append_does_not_poison_last_ts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_path, engine) = open_engine(&dir, "no_poison.cdb", EngineOptions::default());
+
+    let huge = vec![0u8; (1 << 20) + 1];
+    let err = engine.append_at(1, 5_000, &huge).unwrap_err();
+    assert!(matches!(
+        err,
+        ChronoError::RecordTooLarge { size, max }
+            if size == (1 << 20) + 1 && max == 1 << 20
+    ));
+    // Because the oversized append was rejected, timestamp 5_000 must NOT
+    // have been committed — earlier timestamp 500 must still succeed.
+    assert_eq!(engine.append_at(1, 500, b"clean").unwrap(), 1);
+    assert_eq!(engine.get_latest(1).unwrap().unwrap().timestamp_ns(), 500);
+    engine.close(true).unwrap();
+}
+
+#[test]
+fn batch_with_oversized_record_rejects_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, engine) = open_engine(&dir, "atomic_batch.cdb", EngineOptions::default());
+
+    let ok = vec![1u8; 64];
+    let huge = vec![2u8; (1 << 20) + 1];
+    let err = engine
+        .append_batch(&[(1, ok.as_slice()), (2, ok.as_slice()), (3, huge.as_slice())])
+        .unwrap_err();
+    assert!(matches!(err, ChronoError::RecordTooLarge { .. }));
+    assert_eq!(engine.committed_lsn(), 0);
+    engine.close(true).unwrap();
+
+    let (count, rows) = scan(&path);
+    assert_eq!(count, 0);
+    assert!(rows.is_empty());
+}
+
+#[test]
+fn second_writable_open_fails_with_would_block_until_first_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, e1) = open_engine(&dir, "flock.cdb", EngineOptions::default());
+    e1.append_at(1, 100, b"from-e1").unwrap();
+    e1.sync().unwrap();
+
+    let err = Engine::open(&path, EngineOptions::default())
+        .err()
+        .expect("concurrent writable open must fail closed");
+    match err {
+        ChronoError::Io(io_err) => {
+            assert_eq!(io_err.kind(), std::io::ErrorKind::WouldBlock);
+        }
+        other => panic!("expected WouldBlock Io error, got {other:?}"),
+    }
+
+    e1.close(true).unwrap();
+
+    let e2 = Engine::open(&path, EngineOptions::default()).expect("open after release succeeds");
+    assert_eq!(e2.get_latest(1).unwrap().unwrap().payload(), b"from-e1");
+    e2.close(true).unwrap();
+}
+
+#[test]
+fn append_after_u64_max_timestamp_errors_instead_of_panicking_or_wrapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_path, engine) = open_engine(&dir, "ts_max.cdb", EngineOptions::default());
+
+    assert_eq!(engine.append_at(1, u64::MAX, b"at-max").unwrap(), 1);
+    let err = engine
+        .append(1, b"after-max")
+        .expect_err("must reject timestamp overflow");
+    assert!(matches!(
+        err,
+        ChronoError::NonMonotonicTimestamp {
+            previous: u64::MAX,
+            current: u64::MAX,
+        }
+    ));
+    let batch_err = engine
+        .append_batch(&[(1, b"batch-after-max".as_slice())])
+        .expect_err("batch must reject timestamp overflow");
+    assert!(matches!(
+        batch_err,
+        ChronoError::NonMonotonicTimestamp {
+            previous: u64::MAX,
+            current: u64::MAX,
+        }
+    ));
+    assert_eq!(engine.committed_lsn(), 1);
+    engine.close(true).unwrap();
+}

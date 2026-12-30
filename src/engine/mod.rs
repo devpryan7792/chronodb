@@ -36,6 +36,10 @@ pub struct EngineOptions {
     /// Pages pre-allocated on file creation (`0` disables, leaving a sparse
     /// file that grows as pages are written). Ignored by [`Engine::open`].
     pub preallocate_pages: u64,
+    /// Open the backing file with `libc::O_DIRECT` (4 KiB-aligned buffers;
+    /// bypasses OS page cache on writes). Defaults to `false` (buffered
+    /// `pwrite64` + `fdatasync`).
+    pub strict_direct_io: bool,
 }
 
 impl Default for EngineOptions {
@@ -43,23 +47,20 @@ impl Default for EngineOptions {
         Self {
             channel: ChannelOptions::default(),
             preallocate_pages: 256,
+            strict_direct_io: false,
         }
     }
 }
 
 /// Options for [`Engine::open`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpenOptions {
     /// Repair a torn or corrupt tail by truncating back to the last valid
     /// page boundary (SPEC §5.2) instead of failing with the corruption
-    /// error. The bytes cut are reported in [`OpenReport::truncated_bytes`].
+    /// error. Defaults to `false` so corrupt pages never silently truncate
+    /// data on open. The bytes cut are reported in
+    /// [`OpenReport::truncated_bytes`].
     pub repair: bool,
-}
-
-impl Default for OpenOptions {
-    fn default() -> Self {
-        Self { repair: true }
-    }
 }
 
 /// Diagnostics from a recovery open ([`Engine::open_with`]).
@@ -100,6 +101,7 @@ pub struct Engine {
     path: PathBuf,
     index: Arc<EntityIndex>,
     mmap: Arc<MmapManager>,
+    max_record_payload: usize,
 }
 
 impl Engine {
@@ -107,7 +109,7 @@ impl Engine {
     pub fn create(path: &Path, opts: EngineOptions) -> Result<Self> {
         let create = CreateOptions {
             preallocate_pages: opts.preallocate_pages,
-            strict_direct_io: false,
+            strict_direct_io: opts.strict_direct_io,
         };
         let (db, _sb) = DbFile::create(path, &create)?;
         let writer = PageWriter::create_for(db, opts.channel.writer)?;
@@ -115,8 +117,10 @@ impl Engine {
         Self::start(path, chain, writer, opts, Arc::new(EntityIndex::new()))
     }
 
-    /// Reopens an existing database for reads and writes (recovery open,
-    /// the [`OpenOptions::default`] behaviour of [`Engine::open_with`]).
+    /// Reopens an existing database strictly (`repair: false`, the
+    /// [`OpenOptions::default`] behaviour of [`Engine::open_with`]). Callers
+    /// that want torn-tail truncation must opt in via [`Engine::open_with`]
+    /// with `OpenOptions { repair: true }`.
     pub fn open(path: &Path, opts: EngineOptions) -> Result<Self> {
         Ok(Self::open_with(path, opts, OpenOptions::default())?.0)
     }
@@ -132,7 +136,11 @@ impl Engine {
         opts: EngineOptions,
         open_opts: OpenOptions,
     ) -> Result<(Self, OpenReport)> {
-        let (db, _sb) = DbFile::open(path)?;
+        let (db, _sb) = if opts.strict_direct_io {
+            DbFile::open_direct(path)?
+        } else {
+            DbFile::open(path)?
+        };
 
         // Recovery scan: validate + rebuild the sparse index in one pass.
         // Records arrive in LSN order, so each entity's entries are inserted
@@ -202,8 +210,8 @@ impl Engine {
         // worker. The mapping tail overlap must cover the largest possible
         // *file extent* of a record (page headers included) so records
         // never straddle mapping regions (index::mmap).
-        let overlap =
-            crate::storage::writer::max_record_extent(opts.channel.writer.max_record_payload);
+        let max_record_payload = opts.channel.writer.max_record_payload;
+        let overlap = crate::storage::writer::max_record_extent(max_record_payload);
         let mmap = Arc::new(MmapManager::open(path, overlap)?);
         mmap.refresh()?; // superblock / recovered pages are readable now
         let read = ring::ReadSide {
@@ -218,6 +226,7 @@ impl Engine {
             path: path.to_path_buf(),
             index,
             mmap,
+            max_record_payload,
         })
     }
 

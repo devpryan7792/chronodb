@@ -70,8 +70,9 @@ impl Node {
             .copied()
             .find(|&c| c > self.capacity)
             .unwrap_or(FANOUT_STAGES[3]);
-        self.keys.reserve_exact(self.capacity);
-        self.kids.reserve_exact(self.capacity);
+        let additional = self.capacity.saturating_sub(self.keys.len());
+        self.keys.reserve_exact(additional);
+        self.kids.reserve_exact(additional);
     }
 
     #[inline]
@@ -279,21 +280,24 @@ mod tests {
             idx.insert(base | last as u128, entry(last, last + 1, 0));
         }
         assert_eq!(idx.entity_count(), 256);
-        // Walk the single shard to find the deepest node's capacity.
-        let max_capacity = {
+        // Walk the single shard to find the deepest node's capacity and verify
+        // Vec reservations match the exact stage capacity (no over-reservation).
+        let (max_capacity, max_vec_cap) = {
             let mut guard = idx.shards[EntityIndex::shard_of(base)].write();
             let root = guard.as_mut().unwrap();
-            fn max_capacity(node: &Node) -> usize {
-                node.kids
-                    .iter()
-                    .map(max_capacity)
-                    .max()
-                    .unwrap_or(node.capacity)
-                    .max(node.capacity)
+            fn walk(node: &Node) -> (usize, usize) {
+                let mut best = (node.capacity, node.keys.capacity());
+                for kid in &node.kids {
+                    let sub = walk(kid);
+                    best.0 = best.0.max(sub.0);
+                    best.1 = best.1.max(sub.1);
+                }
+                best
             }
-            max_capacity(root)
+            walk(root)
         };
         assert_eq!(max_capacity, 256);
+        assert_eq!(max_vec_cap, 256);
     }
 
     #[test]

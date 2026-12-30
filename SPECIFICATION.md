@@ -21,7 +21,7 @@ Traditional relational databases (PostgreSQL, MySQL) and key-value stores (Rocks
 
 Key Architectural Highlights:
 * **Zero Mutation:** Data pages are write-once, append-only.
-* **Direct I/O & Memory Mapping:** Writes bypass kernel page cache via `O_DIRECT` WAL append; reads utilize memory-mapped (`mmap`) sparse index segments for sub-microsecond `AS OF` point queries.
+* **Buffered or Direct I/O & Memory Mapping:** Writes default to buffered `pwrite64` + `fdatasync` (`EngineOptions::strict_direct_io: false`) and can opt into `libc::O_DIRECT` (4 KiB-aligned buffers); reads utilize memory-mapped (`mmap`) regions and a dense in-memory radix index for sub-microsecond `AS OF` point queries.
 * **Torn-Write Resilience:** Every 4096-byte page boundary is guarded by CRC32-C checksums and monotonic epoch sequence numbers inspired by TigerBeetle.
 * **Zero-Copy Traversal:** Query results point directly to memory-mapped slices without buffer allocations.
 
@@ -61,6 +61,8 @@ Key Architectural Highlights:
 A ChronoDB database consists of a single contiguous file (`*.cdb`) composed of 4096-byte (4 KiB) aligned blocks.
 
 ### 2.1 File Layout Overview
+
+> **Implementation note (v0.1.0):** On-disk `Index Chunk` and `Trailer Block` segments shown in §2.1 are not yet implemented; the file contains only the superblock (page 0) and contiguous 4 KiB record pages, and the in-memory index is dense (one `SparseIndexEntry` per record) and rebuilt by scanning from page 1 on every `open()`.
 ```
 +-------------------------------------------------------------------------+
 | Superblock (Page 0: Bytes 0 - 4095)                                     |
@@ -136,10 +138,10 @@ pub struct RecordHeader {
 ### 3.1 Single-Writer Multi-Reader (SWMR) Model
 * **The Writer:**
   * Only one operating system thread ever holds the write lease.
-  * Writes pass through a lock-free Single-Producer Single-Consumer (SPSC) ring buffer.
-  * Batch commits: The writer groups pending records into 4 KiB buffers and flushes them to disk using `pwrite64` with `fsync` or `O_DSYNC`.
+  * Producers serialize on `submit_lock` and push frames into a Single-Producer Single-Consumer (SPSC) ring buffer (2 MiB default, sized for full 1 MiB payloads + 48-byte frame overhead).
+  * Batch commits: The writer groups pending records into 4 KiB buffers and flushes them to disk using `pwrite64` with `fdatasync` (or opt-in `libc::O_DIRECT` when `EngineOptions::strict_direct_io` is enabled).
 * **The Readers:**
-  * Lock-free, completely non-blocking.
+  * Non-blocking with respect to disk I/O; acquire sharded `parking_lot::RwLock` read guards over the in-memory index shard and `MmapManager` region list.
   * Readers access the file via read-only memory map (`mmap` with `MAP_SHARED`).
   * Readers never read past the atomic `committed_lsn` published by the writer.
 
@@ -224,11 +226,11 @@ chronoctl inspect path/to/database.cdb
 # Query an entity at an exact historical timestamp
 chronoctl query path/to/database.cdb --id "018f2d8b-7b00-7c2a-96e0-7984f4f34f71" --as-of "2026-10-18T10:00:00Z"
 
-# Stream live real-time appends like tail -f
-chronoctl tail path/to/database.cdb --follow
+# Stream the most recent N records (default 10; --follow not yet implemented)
+chronoctl tail path/to/database.cdb 20
 
-# Verify CRC32-C checksum on every single page in the database
-chronoctl verify path/to/database.cdb --strict
+# Verify CRC32-C checksum on every single page in the database (strict by default; pass --repair to truncate)
+chronoctl verify path/to/database.cdb
 ```
 
 ---

@@ -4,7 +4,7 @@
   <h3>Append-only versioned records — ask any entity what it looked like at any moment, in half a microsecond.</h3>
 
   <a href="https://github.com/devpryan7792/chronodb/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/devpryan7792/chronodb/ci.yml?style=flat-square&amp;label=CI&amp;logo=githubactions&amp;logoColor=white"></a>
-  <img alt="Tests" src="https://img.shields.io/badge/tests-94-2dd4bf?style=flat-square&amp;logo=github&amp;logoColor=white">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-98-2dd4bf?style=flat-square&amp;logo=github&amp;logoColor=white">
   <img alt="Rust 1.80+" src="https://img.shields.io/badge/rust-1.80%2B-dea584?style=flat-square&amp;logo=rust&amp;logoColor=black">
   <img alt="Dependencies" src="https://img.shields.io/badge/dependencies-4-818cf8?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-97ca00?style=flat-square">
@@ -14,7 +14,7 @@
 </div>
 
 > [!NOTE]
-> ChronoDB is a from-scratch storage engine: 4 KiB CRC-verified pages, memory-mapped zero-copy reads, a lock-free SPSC write path and a recovery scanner that never loses an acknowledged write. No WAL to replay, no compaction, no background threads on the read path.
+> ChronoDB is a from-scratch storage engine: 4 KiB CRC-verified pages, memory-mapped zero-copy reads (for single-page records), a mutex-serialized producer front-end feeding an SPSC ring, and a recovery scanner that rejects corrupt pages by default (or truncates torn tails with `OpenOptions { repair: true }`). No WAL to replay, no compaction, no background threads on the read path.
 
 ```rust
 let engine = Engine::create("events.cdb".as_ref(), EngineOptions::default())?;
@@ -32,9 +32,9 @@ assert_eq!(past.payload(), b"temperature=21.4");   // time travel, zero-copy
 |---|---|
 | ⏳ **Time travel** | `get_as_of(entity, t)`, `get_latest(entity)`, `scan_history(entity, from, to)` over one append-only file |
 | 🪶 **Zero-copy reads** | payloads are borrowed slices of the mapping; page-spanning records are reassembled into `Cow::Owned` |
-| 🛡️ **Crash safe** | pages are `fdatasync`ed before their appends are acked; torn tails are cut at open; a `SIGKILL` + bit-flip fuzzer proves no acked write is ever lost |
+| 🛡️ **Crash safe** | pages are `fdatasync`ed before their appends are acked and parent directories are `fsync`ed on creation; default `open()` fails closed on corruption, `OpenOptions { repair: true }` truncates torn tails; tested with a `SIGKILL` harness + 120-case deterministic tail-damage suite |
 | 🔒 **Verified data** | CRC32-C over every page and record — SSE 4.2 runtime dispatch with a slicing-by-8 fallback |
-| 🧵 **One writer, many readers** | producers share a lock-free SPSC ring, a single writer packs pages, readers never lock the data path |
+| 🧵 **One writer, many readers** | producers serialize on `submit_lock` into a lock-free SPSC ring, a single writer packs pages, readers take sharded `RwLock`s over the dense in-memory radix index and mmap region list |
 | 🗑️ **Deletes that travel** | tombstones are versioned records too: `get_as_of` returns `None` after a delete, `get_latest` lets you tell *deleted* from *never seen* |
 | 📦 **Tiny surface** | 4 dependencies (`byteorder`, `thiserror`, `parking_lot`, `libc`), MSRV 1.80, no build scripts |
 | 🧰 **Batteries included** | `chronodb` benchmark harnesses + `chronoctl` inspect/verify/recover/tail/query |
@@ -88,11 +88,11 @@ Appends are acked by policy — `Durability::PerBatch` (default) waits for `fdat
 
 ```mermaid
 flowchart LR
-    A["producers<br/><b>append</b> · <b>append_at</b> · <b>append_batch</b>"] --> B["SPSC ring<br/>1 MiB · lock-free"]
-    B --> C["writer thread<br/>page packer → pwrite → fdatasync"]
+    A["producers<br/><b>append</b> · <b>append_at</b> · <b>append_batch</b>"] --> B["submit_lock + SPSC ring<br/>2 MiB · single-consumer"]
+    B --> C["writer thread<br/>page packer → pwrite (opt-in O_DIRECT) → fdatasync"]
     C --> D[("events.cdb<br/>superblock · 4 KiB pages · CRC32-C")]
-    D --> E["mmap regions<br/>zero-copy payload slices"]
-    E --> F["sparse radix index<br/>256 shards · adaptive nodes"]
+    D --> E["mmap regions<br/>zero-copy single-page slices"]
+    E --> F["dense radix index<br/>256 shards · in-memory"]
     F --> G["get_as_of · get_latest · scan_history"]
 ```
 
@@ -108,12 +108,12 @@ flowchart LR
 <details>
 <summary><b>Recovery contract &amp; the two bugs the fuzzer caught</b></summary>
 
-On open, the tail is validated page by page (CRC, page epochs, LSN/timestamp continuity). A torn or corrupt tail is cut back to the first page of the damaged record, the sparse index is rebuilt in one pass, and the writer resumes from the recovered LSN, clock and page cursors. Fuzzed guarantees:
+On open, the tail is validated page by page (CRC, page epochs, LSN/timestamp continuity). By default (`OpenOptions { repair: false }`) any corruption returns an error without modifying the file; with `repair: true` (or `chronoctl recover`), a torn or corrupt tail is cut back to the first page of the damaged record, the dense in-memory index is rebuilt in one pass, and the writer resumes from the recovered LSN, clock and page cursors. Verified guarantees (not coverage-guided fuzzing or `dm-log-writes` block-layer fault injection):
 
-- **Completeness** — every acknowledged write survives a `SIGKILL` mid-append.
+- **Completeness** — every acknowledged write survives a `SIGKILL` mid-append (OS page cache retained).
 - **Soundness** — recovery never invents a record; the recovered set is always a contiguous, byte-exact prefix of what was written.
 
-Adversarial fuzzing (120 randomized tail-damage cases) paid for itself twice:
+The 120-case deterministic tail-damage harness paid for itself twice:
 
 1. in-flight spanning fragments were being reported as *completed* records;
 2. cutting a torn trailing record left a stale page high-water mark, so a resumed writer later failed the strict scan with a "non-zero page after a free page" hole.
@@ -135,7 +135,7 @@ chronoctl query   <file> --id <uuid|hex|dec> [--as-of <rfc3339|unix-ns>]
 ## 🧪 Testing
 
 ```sh
-cargo test --locked                  # 94 tests, debug
+cargo test --locked                  # 98 tests, debug
 cargo test --locked --release        # same suite, optimised
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
@@ -159,7 +159,7 @@ cargo fmt --check
 |  | ChronoDB | SQLite | DuckDB |
 |---|---|---|---|
 | as-of point read (p50) | **0.50 µs** | 6.28 µs | 1.37 ms |
-| storage model | append-only mmap pages + sparse index | B-tree + WAL | columnar + ART |
+| storage model | append-only mmap pages + dense radix index | B-tree + WAL | columnar + ART |
 | interface | Rust API | SQL | SQL |
 | sweet spot | versioned point reads, time-travel queries | general OLTP | analytics / scans |
 | best avoided for | joins, ad-hoc SQL, multi-writer workloads | millions of point lookups | latency-sensitive point reads |
@@ -175,7 +175,7 @@ No. v0.1.0 is a complete, tested implementation of the design in [`SPECIFICATION
 <details>
 <summary><b>Why not just use SQLite?</b></summary>
 
-For general workloads, use SQLite. ChronoDB wins only where the access pattern is *"entity E as of time T"* at scale: it resolves those ~12× faster than SQLite on the same data, returns payloads with zero copies, and needs no query planner, no WAL and no vacuum. In exchange you give up SQL, joins and transactions across entities.
+For general workloads, use SQLite. ChronoDB wins only where the access pattern is *"entity E as of time T"* at scale: on the in-process Rust vs Python `sqlite3` benchmark above (warm tmpfs, 21 MiB dataset), it resolves those ~12× faster than Python-wrapped SQLite (expect a smaller margin against native C/Rust SQLite), returns single-page payloads with zero copies, and needs no query planner, no WAL and no vacuum. In exchange you give up SQL, joins and transactions across entities.
 </details>
 
 <details>
@@ -187,7 +187,7 @@ A delete is just another versioned record with the tombstone flag set. `get_as_o
 <details>
 <summary><b>What happens on a hard power loss?</b></summary>
 
-Whatever was acknowledged under the configured durability policy is on disk; anything else may be missing or torn. On the next open, the scanner validates page CRCs, epochs and LSN continuity, cuts the file back to the last valid record boundary and resumes. There is no replay step — the repaired file *is* the state.
+Whatever was acknowledged under the configured durability policy is flushed with `fdatasync` (and parent directory entries are `fsync`ed on creation); anything else may be missing or torn. On the next open, the default `repair: false` mode fails closed without modifying the file; passing `OpenOptions { repair: true }` (or running `chronoctl recover`) validates page CRCs, epochs and LSN continuity, cuts the file back to the last valid record boundary and resumes. There is no replay step — the repaired file *is* the state.
 </details>
 
 <details>
@@ -202,7 +202,7 @@ CRC32-C is hardware-accelerated on every x86-64 CPU since ~2010 (`SSE 4.2`), so 
 src/
   storage/    on-disk format (page.rs, record.rs), CRC32-C, pwrite layer,
               page packer/writer, recovery + validation scanner
-  index/      memory-mapped regions (mmap.rs), sharded adaptive radix index
+  index/      memory-mapped regions (mmap.rs), sharded dense radix index
   engine/     SPSC ring, writer thread, ack slab, read path, Engine facade
   bin/        chronodb (benchmarks) · chronoctl (inspect/repair) CLIs
 tests/        layer suites · CLI end-to-end · crash-recovery harness
@@ -216,7 +216,7 @@ SPECIFICATION.md   format tables, contracts, roadmap
 
 - [x] Phase 1 — on-disk format, CRC32-C, low-level I/O
 - [x] Phase 2 — append-only write path, SPSC ring, LSN counter
-- [x] Phase 3 — mmap read path, sparse radix index, as-of queries
+- [x] Phase 3 — mmap read path, dense radix index, as-of queries
 - [x] Phase 4 — crash recovery, corruption repair, `chronoctl`
 - [x] Phase 5 — power-loss fuzzing, SQLite/DuckDB benchmark suite
 - [ ] ARM NEON CRC32-C path (currently software slicing-by-8 on non-x86)
