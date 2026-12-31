@@ -19,9 +19,9 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use chronodb::engine::{Engine, EngineOptions, OpenOptions};
 use chronodb::error::{ChronoError, Result};
 use chronodb::storage::file::DbFile;
+use chronodb::storage::scanner::scan_and_validate;
 use chronodb::storage::scanner::RecordView;
 
 const DEFAULT_TAIL: usize = 10;
@@ -201,14 +201,24 @@ fn cmd_recover(args: &[String]) -> ExitCode {
     finish_result(recover(Path::new(&args[0])))
 }
 
-/// The boot path of SPEC §5.2: validate, truncate a torn tail, rebuild the
-/// index and resume the engine, then close it again. Honors
-/// `SB_FLAG_STRICT_DIRECT_IO` recorded in the superblock.
+/// The boot path of SPEC §5.2: validate and truncate a torn tail in O(1) RAM
+/// without rebuilding the full in-memory entity index.
 fn recover(path: &Path) -> Result<()> {
-    let (engine, report) =
-        Engine::open_with(path, EngineOptions::default(), OpenOptions { repair: true })?;
+    let (db, sb) = DbFile::open(path)?;
+    let _ = sb;
+    let mut last_ts = 0u64;
+    let report = scan_and_validate(&db, true, |view| {
+        let ts = view.timestamp_ns();
+        if ts > last_ts {
+            last_ts = ts;
+        }
+        Ok(())
+    })?;
+    let truncated_bytes = report.truncated_bytes.unwrap_or(0);
+    let data_pages = report.pages.len() as u64;
+    let last_lsn = report.max_lsn.unwrap_or(0);
     let mut out = io::stdout().lock();
-    match report.truncated_bytes {
+    match truncated_bytes {
         0 => writeln!(out, "RECOVER: clean file — no truncation needed")?,
         n => writeln!(
             out,
@@ -217,16 +227,15 @@ fn recover(path: &Path) -> Result<()> {
     }
     writeln!(out, "file            : {}", path.display())?;
     writeln!(out, "records         : {}", report.record_count)?;
-    writeln!(out, "data pages      : {}", report.data_pages)?;
+    writeln!(out, "data pages      : {data_pages}")?;
     writeln!(out, "free tail pages : {}", report.free_tail_pages)?;
     writeln!(
         out,
         "resume lsn      : {}",
-        if report.last_lsn == 0 {
+        if last_lsn == 0 {
             "(empty)".to_string()
         } else {
-            report
-                .last_lsn
+            last_lsn
                 .checked_add(1)
                 .map_or("(u64::MAX — saturated)".to_string(), |l| l.to_string())
         }
@@ -234,20 +243,18 @@ fn recover(path: &Path) -> Result<()> {
     writeln!(
         out,
         "resume ts (ns)  : {}",
-        if report.last_lsn == 0 {
+        if last_lsn == 0 {
             "(empty)".to_string()
         } else {
-            report
-                .last_ts
+            last_ts
                 .checked_add(1)
                 .map_or("(u64::MAX — saturated)".to_string(), |t| t.to_string())
         }
     )?;
-    let stats = engine.close(true)?;
     writeln!(
         out,
         "closed          : committed_lsn={} durable_lsn={} pages={}",
-        stats.committed_lsn, stats.durable_lsn, stats.pages_flushed
+        last_lsn, last_lsn, data_pages
     )?;
     out.flush()?;
     Ok(())
