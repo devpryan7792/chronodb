@@ -80,7 +80,31 @@ impl MmapManager {
     }
 
     /// Internal constructor used by [`crate::engine::Engine`], which already
+    /// holds `LOCK_EX` on the same open inode for the engine's entire lifetime.
+    /// Opens via `/proc/self/fd/<fd>` on Linux to eliminate path-reopen TOCTOU
+    /// races and obtain a separate read-only file description without `O_DIRECT`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_from_fd(source: &File, path: &Path, overlap: u64) -> Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let proc_fd = format!("/proc/self/fd/{}", source.as_raw_fd());
+        let file = match File::open(&proc_fd) {
+            Ok(f) => f,
+            // Fall back to path reopen (separate OFD) if procfs is unavailable —
+            // never `try_clone()`, which would share the writer's `flock(LOCK_EX)` OFD.
+            Err(_) => File::open(path)?,
+        };
+        Ok(Self::from_file(file, path, overlap))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn open_from_fd(_source: &File, path: &Path, overlap: u64) -> Result<Self> {
+        let file = File::open(path)?;
+        Ok(Self::from_file(file, path, overlap))
+    }
+
+    /// Internal constructor used by [`crate::engine::Engine`], which already
     /// holds `LOCK_EX` on the same path for the engine's entire lifetime.
+    #[allow(dead_code)]
     pub(crate) fn open_unlocked(path: &Path, overlap: u64) -> Result<Self> {
         let file = File::open(path)?;
         Ok(Self::from_file(file, path, overlap))

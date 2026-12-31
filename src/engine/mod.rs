@@ -227,7 +227,11 @@ impl Engine {
         // so the internal mmap handle opens unlocked to avoid self-conflict.
         let max_record_payload = opts.channel.writer.max_record_payload;
         let overlap = crate::storage::writer::max_record_extent(max_record_payload);
-        let mmap = Arc::new(MmapManager::open_unlocked(path, overlap)?);
+        let mmap = Arc::new(MmapManager::open_from_fd(
+            writer.file().raw_file(),
+            path,
+            overlap,
+        )?);
         mmap.refresh_to(valid_bytes)?; // expose only the written/validated prefix
         let read = ring::ReadSide {
             index: Arc::clone(&index),

@@ -210,6 +210,11 @@ pub struct DbFile {
 }
 
 impl DbFile {
+    /// Borrow the underlying OS file handle (used by `MmapManager::open_from_fd`
+    /// to avoid path-reopen TOCTOU races).
+    pub(crate) fn raw_file(&self) -> &File {
+        &self.file
+    }
     // -- construction -------------------------------------------------------
 
     /// Creates a brand-new database: page 0 carries the superblock, then the
