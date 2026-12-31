@@ -397,12 +397,6 @@ impl PageWriter {
         Ok(())
     }
 
-    /// Zero-fill a brand-new page and reset its bookkeeping.
-    pub fn open_fresh_page(&mut self) {
-        self.page.as_mut_slice().fill(0);
-        self.open = OpenPage::fresh();
-    }
-
     /// Terminate the open page: zero-pad the payload tail, write the 32-byte
     /// header, stamp the CRC32-C, and stage the page for the positioned
     /// write. Also re-applies the `prev_page_lsn` contract.
