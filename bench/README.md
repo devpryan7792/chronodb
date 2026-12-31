@@ -14,7 +14,7 @@ time T?"), plus latest-row lookups and per-entity history scans.
      (entity, exact-record-timestamp) pairs;
    - **latest** — `Engine::get_latest(entity)` for `--latest` random entities;
    - **entity-scan** — full `scan_history` of `--scans` random entities,
-     payloads materialised.
+     CRC32-C verified (single-page payloads are zero-copy `Cow::Borrowed`).
    It verifies every answer (timestamp/entity match, payload byte count) and
    fails on any miss, then writes `dataset.tsv` (`i`, `entity`, `ts`),
    `asof.tsv`, `latest.tsv`, `scan.tsv` and `chronodb.json` to `--out-dir`.
@@ -81,7 +81,7 @@ Load/build time and storage for the same dataset:
 
 | engine      | ingest + index | file size | settings                        |
 |-------------|----------------|-----------|---------------------------------|
-| chronodb    | 0.052 s        | 21.2 MiB  | mmap + sparse index, in-process |
+| chronodb    | 0.052 s        | 21.2 MiB  | mmap + dense radix index, in-process |
 | sqlite      | 1.218 s        | 20.4 MiB  | stdlib defaults                 |
 | sqlite-mmap | (reuses above) | 20.4 MiB  | `mmap_size=256 MiB`             |
 | duckdb      | 107.9 s        | 13.0 MiB  | ART index on `(entity, ts)`     |
@@ -89,12 +89,17 @@ Load/build time and storage for the same dataset:
 ## Caveats
 
 - **Measurement method is not identical.** ChronoDB is measured in-process in
-  Rust; SQLite and DuckDB are driven from Python, so their numbers include the
-  Python client-call overhead (statement bind/execute/fetch). That overhead is
-  conservative for them — it inflates their times — but of the same order as
-  SQLite's own query cost, so SQLite's "true" cost is likely closer to half the
-  reported figures. ChronoDB's per-call `Instant` overhead (~20 ns) is visible
-  at the p50 but negligible against its ~500 ns query cost.
+  Rust (CRC32-C verified, zero-copy `Cow::Borrowed` for single-page records —
+  payload bytes are read for CRC verification, not copied into a new buffer);
+  SQLite and DuckDB are driven from Python, so their numbers include the Python
+  client-call overhead (statement bind/execute/fetch) and object allocation.
+  That overhead inflates their times relative to native C/Rust callers.
+- **Cache sizing & index residency differ.** SQLite runs with its default ~2 MiB
+  `cache_size` over a 20.4 MiB file, whereas ChronoDB keeps its entire dense
+  in-memory radix index in RAM.
+- **Historical `2026-10-19` artifact note.** `bench/results/read-latency-2026-10-19.json`
+  used sequential entity IDs `0..999` prior to SplitMix64 shard hashing, so all
+  entities collided onto shard 0 in that single-threaded run.
 - **`sqlite-mmap` mirrors ChronoDB's memory-mapped access path** (the
   `PRAGMA mmap_size` row); the `sqlite` row is stock defaults (page cache +
   `pread`).
@@ -104,6 +109,7 @@ Load/build time and storage for the same dataset:
   as a point-read baseline. Its build time is dominated by Python-side
   `executemany` row-at-a-time inserts, not the engine.
 - **tmpfs, warm cache, single thread.** Everything runs from the OS page cache
-  on tmpfs; these are latency-structure comparisons, not cold-storage or
-  concurrency benchmarks. ChronoDB's as-of path additionally CRC-verifies the
-  record it returns on every read.
+  on `tmpfs` (where `fdatasync` is a no-op, so write timings do not reflect
+  block-layer flush latency); these are latency-structure comparisons, not
+  cold-storage or concurrency benchmarks. ChronoDB's as-of path additionally
+  CRC-verifies the record it returns on every read.

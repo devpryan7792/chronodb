@@ -467,7 +467,7 @@ def main() -> int:
         "chronodb": {
             "build_secs": chronodb["write_secs"],
             "file_bytes": chronodb["file_bytes"],
-            "settings": "mmap + sparse index, in-process",
+            "settings": "mmap + dense radix index, in-process",
             "asof": chronodb["asof"],
             "latest": chronodb["latest"],
             "entity_scan": chronodb["entity_scan"],

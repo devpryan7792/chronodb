@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{ChronoError, Result};
-use crate::storage::page::{page_offset, Superblock, PAGE_SIZE, SB_FLAG_STRICT_DIRECT_IO};
+use crate::storage::page::{Superblock, PAGE_SIZE, SB_FLAG_STRICT_DIRECT_IO};
 
 // ---------------------------------------------------------------------------
 // aligned scratch buffers
@@ -51,6 +51,12 @@ unsafe impl Sync for AlignedBuf {}
 impl AlignedBuf {
     /// Allocates a zeroed buffer of `len` bytes with `align` alignment.
     pub fn zeroed(len: usize, align: usize) -> Result<Self> {
+        if len == 0 {
+            return Err(ChronoError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "aligned buffer length must be > 0",
+            )));
+        }
         let layout = Layout::from_size_align(len, align)
             .map_err(|e| ChronoError::Io(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
         let ptr = unsafe { alloc_zeroed(layout) };
@@ -221,46 +227,74 @@ impl DbFile {
         }
         let sb = Superblock::new(generate_cluster_id(), flags, now_ns());
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-
-        let mut sb_page = AlignedBuf::zeroed(PAGE_SIZE, PAGE_SIZE)?;
-        sb.encode(sb_page.as_mut_slice().try_into().expect("PAGE_SIZE"));
-        file.write_all_at(sb_page.as_slice(), 0)?;
-
-        let mut db = Self {
-            file,
-            path: path.to_path_buf(),
-            direct_io: false,
-            read_only: false,
-            alloc_mode: AllocMode::None,
-        };
-        if opts.preallocate_pages > 0 {
-            db.preallocate(opts.preallocate_pages)?;
-        }
+        let mut open_opts = OpenOptions::new();
+        open_opts.read(true).write(true).create_new(true);
         if opts.strict_direct_io {
-            // Reopen the live handle so metadata ops (create) do not pay the
-            // O_DIRECT alignment tax, but all data pages do.
-            db.reopen(true)?;
+            open_opts.custom_flags(libc::O_DIRECT);
         }
-        lock_exclusive(&db.file, path)?;
-        db.sync_all()?; // durable: superblock + file size before any appends
-        sync_parent_dir(path)?; // durable: directory entry survives power loss
-        Ok((db, sb))
+        let file = open_opts.open(path)?;
+
+        let init = (|| -> Result<Self> {
+            // Acquire the exclusive lock immediately before writing any bytes
+            // so concurrent processes cannot race initialization.
+            lock_exclusive(&file, path)?;
+
+            let mut sb_page = AlignedBuf::zeroed(PAGE_SIZE, PAGE_SIZE)?;
+            sb.encode(sb_page.as_mut_slice().try_into().expect("PAGE_SIZE"));
+            let mut written = 0usize;
+            while written < PAGE_SIZE {
+                let n = file.write_at(&sb_page.as_slice()[written..PAGE_SIZE], written as u64)?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write_at returned 0 bytes while writing superblock",
+                    )
+                    .into());
+                }
+                if opts.strict_direct_io && n % PAGE_SIZE != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        format!("unaligned O_DIRECT short write of {n} bytes on superblock"),
+                    )
+                    .into());
+                }
+                written += n;
+            }
+
+            let mut db = Self {
+                file,
+                path: path.to_path_buf(),
+                direct_io: opts.strict_direct_io,
+                read_only: false,
+                alloc_mode: AllocMode::None,
+            };
+            if opts.preallocate_pages > 0 {
+                db.preallocate(opts.preallocate_pages)?;
+            }
+            db.sync_all()?; // durable: superblock + file size before any appends
+            sync_parent_dir(path)?; // durable: directory entry survives power loss
+            Ok(db)
+        })();
+
+        match init {
+            Ok(db) => Ok((db, sb)),
+            Err(e) => {
+                let _ = std::fs::remove_file(path);
+                Err(e)
+            }
+        }
     }
 
     /// Opens an existing database for reading and writing after a full
-    /// superblock validation (SPEC §5.2 step 1).
+    /// superblock validation (SPEC §5.2 step 1). If the superblock records
+    /// `SB_FLAG_STRICT_DIRECT_IO`, `O_DIRECT` is enabled on the locked fd.
     pub fn open(path: &Path) -> Result<(Self, Superblock)> {
-        let (file, sb) = open_validated(path, false, false)?;
+        let (file, sb, direct_io) = open_validated(path, false, false)?;
         Ok((
             Self {
                 file,
                 path: path.to_path_buf(),
-                direct_io: false,
+                direct_io,
                 read_only: false,
                 alloc_mode: AllocMode::None,
             },
@@ -271,12 +305,12 @@ impl DbFile {
     /// Same as [`DbFile::open`] but additionally opens the live handle with
     /// `O_DIRECT`.
     pub fn open_direct(path: &Path) -> Result<(Self, Superblock)> {
-        let (file, sb) = open_validated(path, false, true)?;
+        let (file, sb, direct_io) = open_validated(path, false, true)?;
         Ok((
             Self {
                 file,
                 path: path.to_path_buf(),
-                direct_io: true,
+                direct_io,
                 read_only: false,
                 alloc_mode: AllocMode::None,
             },
@@ -284,9 +318,10 @@ impl DbFile {
         ))
     }
 
-    /// Opens for inspection only.
+    /// Opens for inspection only while holding a shared `flock(LOCK_SH)` so
+    /// external writers or tail repairs cannot mutate or truncate underneath.
     pub fn open_read_only(path: &Path) -> Result<(Self, Superblock)> {
-        let (file, sb) = open_validated(path, true, false)?;
+        let (file, sb, _direct_io) = open_validated(path, true, false)?;
         Ok((
             Self {
                 file,
@@ -297,17 +332,6 @@ impl DbFile {
             },
             sb,
         ))
-    }
-
-    fn reopen(&mut self, direct: bool) -> Result<()> {
-        let mut o = OpenOptions::new();
-        o.read(true)
-            .write(true)
-            .custom_flags(if direct { libc::O_DIRECT } else { 0 });
-        let f = o.open(&self.path)?;
-        self.file = f;
-        self.direct_io = direct;
-        Ok(())
     }
 
     // -- introspection -------------------------------------------------------
@@ -380,13 +404,25 @@ impl DbFile {
     /// Reads exactly one page into `buf[0..PAGE_SIZE]`.
     pub fn read_page(&self, page_index: u64, buf: &mut AlignedBuf) -> Result<()> {
         self.ensure_writable_target(page_index, buf)?;
+        let base_off = page_index
+            .checked_mul(crate::storage::page::PAGE_SIZE_U64)
+            .ok_or_else(|| {
+                ChronoError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("page offset overflow for page {page_index}"),
+                ))
+            })?;
         let mut pos = 0usize;
         let want = PAGE_SIZE;
         let whole = buf.as_mut_slice();
         while pos < want {
-            let n = self
-                .file
-                .read_at(&mut whole[pos..want], page_offset(page_index) + pos as u64)?;
+            let off = base_off.checked_add(pos as u64).ok_or_else(|| {
+                ChronoError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("read offset overflow at page {page_index}"),
+                ))
+            })?;
+            let n = self.file.read_at(&mut whole[pos..want], off)?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -432,14 +468,27 @@ impl DbFile {
         if pages == 0 {
             return Ok(());
         }
-        let len = pages * PAGE_SIZE;
+        let len = pages.checked_mul(PAGE_SIZE).ok_or_else(|| {
+            ChronoError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("write length overflow for {pages} pages"),
+            ))
+        })?;
         if buf.len() < len {
             return Err(ChronoError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("write buffer needs {len} bytes, got {}", buf.len()),
             )));
         }
-        if (page_offset(page_index) % crate::storage::page::PAGE_SIZE_U64) != 0 {
+        let base_off = page_index
+            .checked_mul(crate::storage::page::PAGE_SIZE_U64)
+            .ok_or_else(|| {
+                ChronoError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("write offset overflow for page {page_index}"),
+                ))
+            })?;
+        if base_off % crate::storage::page::PAGE_SIZE_U64 != 0 {
             return Err(ChronoError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("write offset {page_index} not page aligned"),
@@ -453,10 +502,28 @@ impl DbFile {
         }
         let mut written = 0usize;
         while written < len {
-            written += self.file.write_at(
-                &buf.as_slice()[written..len],
-                page_offset(page_index) + written as u64,
-            )?;
+            let off = base_off.checked_add(written as u64).ok_or_else(|| {
+                ChronoError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("write offset overflow at page {page_index}"),
+                ))
+            })?;
+            let n = self.file.write_at(&buf.as_slice()[written..len], off)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    format!("write_at returned 0 bytes at page {page_index}"),
+                )
+                .into());
+            }
+            if self.direct_io && n % PAGE_SIZE != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    format!("unaligned O_DIRECT short write of {n} bytes at page {page_index}"),
+                )
+                .into());
+            }
+            written += n;
         }
         Ok(())
     }
@@ -520,7 +587,48 @@ fn lock_exclusive(file: &File, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open_validated(path: &Path, read_only: bool, direct: bool) -> Result<(File, Superblock)> {
+pub(crate) fn lock_shared(file: &File, path: &Path) -> Result<()> {
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Err(ChronoError::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "database {} is currently locked by an active writer",
+                    path.display()
+                ),
+            )));
+        }
+        return Err(ChronoError::Io(err));
+    }
+    Ok(())
+}
+
+fn enable_direct_io(file: &File, path: &Path) -> Result<()> {
+    let fd = file.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(ChronoError::Io(io::Error::last_os_error()));
+    }
+    if flags & libc::O_DIRECT != 0 {
+        return Ok(());
+    }
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_DIRECT) };
+    if rc < 0 {
+        return Err(ChronoError::Io(io::Error::last_os_error()));
+    }
+    let updated = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if updated < 0 || updated & libc::O_DIRECT == 0 {
+        return Err(ChronoError::Io(io::Error::other(format!(
+            "kernel refused to enable O_DIRECT on {}",
+            path.display()
+        ))));
+    }
+    Ok(())
+}
+
+fn open_validated(path: &Path, read_only: bool, direct: bool) -> Result<(File, Superblock, bool)> {
     let mut o = OpenOptions::new();
     o.read(true);
     if !read_only {
@@ -530,7 +638,9 @@ fn open_validated(path: &Path, read_only: bool, direct: bool) -> Result<(File, S
         }
     }
     let file = o.open(path)?;
-    if !read_only {
+    if read_only {
+        lock_shared(&file, path)?;
+    } else {
         lock_exclusive(&file, path)?;
     }
     let mut sb_page = AlignedBuf::zeroed(PAGE_SIZE, PAGE_SIZE)?;
@@ -552,7 +662,13 @@ fn open_validated(path: &Path, read_only: bool, direct: bool) -> Result<(File, S
         .try_into()
         .expect("superblock page is exactly PAGE_SIZE");
     let sb = Superblock::decode(&sb_arr)?;
-    Ok((file, sb))
+    let mut direct_io = !read_only && direct;
+    if !read_only && sb.strict_direct_io() && !direct_io {
+        // Keep the exact same open file description so our flock stays held.
+        enable_direct_io(&file, path)?;
+        direct_io = true;
+    }
+    Ok((file, sb, direct_io))
 }
 
 impl io::Write for DbFile {

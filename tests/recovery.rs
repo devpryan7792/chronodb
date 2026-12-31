@@ -655,7 +655,10 @@ fn spanning_record_bad_record_crc_repair_cuts_all_orphan_fragments() {
     assert!(rep2.clean);
     assert_eq!(rep2.record_count, 2);
     assert_eq!(rep2.last_lsn, 2);
-    assert_eq!(engine.get_latest(E).unwrap().unwrap().payload(), b"after-repair");
+    assert_eq!(
+        engine.get_latest(E).unwrap().unwrap().payload(),
+        b"after-repair"
+    );
     engine.close(true).unwrap();
 }
 
@@ -678,7 +681,10 @@ fn nonzero_page_after_zero_page_is_repaired_when_repair_is_true() {
     let err = Engine::open_with(&path, opts(10), OpenOptions { repair: false })
         .err()
         .expect("strict open must reject non-zero page after zero page");
-    assert!(matches!(err, ChronoError::CorruptPage { page_index: 5, .. }));
+    assert!(matches!(
+        err,
+        ChronoError::CorruptPage { page_index: 5, .. }
+    ));
 
     // Repair open must truncate at page 5 and keep the valid prefix + free tail.
     let (engine, rep) = Engine::open_with(&path, opts(10), OpenOptions { repair: true }).unwrap();

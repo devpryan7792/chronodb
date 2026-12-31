@@ -106,6 +106,7 @@ fn assert_prefix(records: &[(u64, Vec<u8>)], context: &str) -> u64 {
 /// one `ACK <lsn>` line per completed `fdatasync` — until the parent's
 /// `SIGKILL` lands in the middle of the next append.
 #[test]
+#[ignore = "subprocess helper invoked by sigkill_never_loses_acknowledged_records"]
 fn crash_child_writer() {
     let Ok(db) = std::env::var(CHILD_ENV) else {
         return;
@@ -132,7 +133,7 @@ fn crash_child_writer() {
 
 fn spawn_child(path: &Path) -> Child {
     Command::new(std::env::current_exe().expect("current exe"))
-        .args(["--exact", "crash_child_writer", "--nocapture"])
+        .args(["--exact", "crash_child_writer", "--ignored", "--nocapture"])
         .env(CHILD_ENV, path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

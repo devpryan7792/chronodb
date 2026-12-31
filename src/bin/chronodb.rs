@@ -21,7 +21,7 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -32,23 +32,46 @@ use chronodb::storage::file::DbFile;
 use chronodb::storage::scanner::scan_and_validate;
 
 const WRITE_USAGE: &str = "usage: chronodb bench [--file PATH] [--records N] [--payload BYTES] \
-                           [--threads T]";
+                           [--threads T] [--help]";
 const READ_USAGE: &str = "usage: chronodb readbench [--file PATH] [--records N] [--entities M] \
                           [--payload BYTES] [--queries Q] [--latest L] [--scans S] [--seed S] \
-                          [--out-dir DIR] [--json PATH]";
+                          [--out-dir DIR] [--json PATH] [--help]";
 
 /// Records per `append_batch` call during the readbench write phase (one
 /// worker iteration, one durability step, densely packed pages).
 const WRITE_BATCH: usize = 4096;
 
+fn is_broken_pipe(err: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(io_err) = err.downcast_ref::<io::Error>() {
+        return io_err.kind() == io::ErrorKind::BrokenPipe;
+    }
+    false
+}
+
+fn out_line(line: impl std::fmt::Display) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{line}")?;
+    out.flush()
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("--help" | "-h") => {
+            let mut out = io::stdout().lock();
+            let _ = writeln!(out, "{WRITE_USAGE}");
+            let _ = writeln!(out, "{READ_USAGE}");
+            let _ = writeln!(
+                out,
+                "note: `bench` uses PerBatch durability (unbatched appends flush one 4 KiB page each)"
+            );
+            ExitCode::SUCCESS
+        }
         Some("bench") => dispatch(&args[1..], parse_write_args, run_write, WRITE_USAGE),
         Some("readbench") => dispatch(&args[1..], parse_read_args, run_read, READ_USAGE),
         _ => {
-            eprintln!("{WRITE_USAGE}");
-            eprintln!("{READ_USAGE}");
+            let _ = writeln!(io::stderr(), "{WRITE_USAGE}");
+            let _ = writeln!(io::stderr(), "{READ_USAGE}");
             ExitCode::from(2)
         }
     }
@@ -60,18 +83,23 @@ fn dispatch<T>(
     run: fn(&T) -> Result<(), Box<dyn std::error::Error>>,
     usage: &str,
 ) -> ExitCode {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        let _ = out_line(usage);
+        return ExitCode::SUCCESS;
+    }
     let parsed = match parse(args) {
         Ok(a) => a,
         Err(msg) => {
-            eprintln!("chronodb: {msg}");
-            eprintln!("{usage}");
+            let _ = writeln!(io::stderr(), "chronodb: {msg}");
+            let _ = writeln!(io::stderr(), "{usage}");
             return ExitCode::from(2);
         }
     };
     match run(&parsed) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if is_broken_pipe(e.as_ref()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("chronodb: {e}");
+            let _ = writeln!(io::stderr(), "chronodb: {e}");
             ExitCode::FAILURE
         }
     }
@@ -138,13 +166,13 @@ fn run_write(args: &BenchArgs) -> Result<(), Box<dyn std::error::Error>> {
     let payload = vec![0xA5u8; args.payload];
     let engine = Arc::new(Engine::create(&args.file, EngineOptions::default())?);
 
-    println!(
+    out_line(format_args!(
         "chronodb bench: {} records x {} B payload, {} thread(s), file {}",
         args.records,
         args.payload,
         args.threads,
         args.file.display()
-    );
+    ))?;
 
     let start = Instant::now();
     let mut handles = Vec::new();
@@ -191,24 +219,32 @@ fn run_write(args: &BenchArgs) -> Result<(), Box<dyn std::error::Error>> {
     let secs = elapsed.as_secs_f64();
     let per_sec = total as f64 / secs.max(f64::MIN_POSITIVE);
     let mb_s = (total as f64 * args.payload as f64) / secs.max(f64::MIN_POSITIVE) / 1e6;
-    println!("appended        : {total} records in {:.3} s", secs);
-    println!("throughput      : {per_sec:.0} records/s, {mb_s:.1} MB/s");
-    println!(
+    let mut out = io::stdout().lock();
+    writeln!(out, "appended        : {total} records in {:.3} s", secs)?;
+    writeln!(
+        out,
+        "throughput      : {per_sec:.0} records/s, {mb_s:.1} MB/s"
+    )?;
+    writeln!(
+        out,
         "lsn range       : {}..={}",
         if min_lsn == u64::MAX { 0 } else { min_lsn },
         max_lsn
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "sync barrier    : durable_lsn {} in {:.3} ms",
         durable,
         sync_elapsed.as_secs_f64() * 1e3
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "close           : committed {} durable {} data pages {}",
         stats.committed_lsn, stats.durable_lsn, stats.pages_flushed
-    );
+    )?;
     let bytes = std::fs::metadata(&args.file)?.len();
-    println!("file            : {} bytes", bytes);
+    writeln!(out, "file            : {} bytes", bytes)?;
+    out.flush()?;
     Ok(())
 }
 
@@ -379,8 +415,8 @@ impl Latency {
         )
     }
 
-    fn print(&self, label: &str) {
-        println!(
+    fn print(&self, label: &str) -> io::Result<()> {
+        out_line(format_args!(
             "{label:<13}: n={} hits={} mean={} ns  p50={} p90={} p99={} p99.9={} max={} ns",
             self.n,
             self.hits,
@@ -390,7 +426,7 @@ impl Latency {
             self.p99_ns,
             self.p999_ns,
             self.max_ns
-        );
+        ))
     }
 }
 
@@ -435,13 +471,13 @@ fn run_read(args: &ReadArgs) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&out_dir)?;
 
     let engine = Engine::create(&args.file, EngineOptions::default())?;
-    println!(
+    out_line(format_args!(
         "chronodb readbench: {} records x {} B payload over {} entities, file {}",
         args.records,
         args.payload,
         args.entities,
         args.file.display()
-    );
+    ))?;
 
     // ---- write phase: one batch per 4096 records, densely packed pages ----
     let write_start = Instant::now();
@@ -470,10 +506,13 @@ fn run_read(args: &ReadArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     engine.sync()?;
     let write_secs = write_start.elapsed().as_secs_f64();
-    if written != args.records || engine.committed_lsn() != args.records {
+    // Close the writer before taking a shared `flock` for the offline scan,
+    // then reopen cleanly for the read measurement phase.
+    let write_stats = engine.close(true)?;
+    if written != args.records || write_stats.committed_lsn != args.records {
         return Err(format!(
             "write phase incomplete: appended {written}, committed {}",
-            engine.committed_lsn()
+            write_stats.committed_lsn
         )
         .into());
     }
@@ -488,6 +527,7 @@ fn run_read(args: &ReadArgs) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         })?;
     }
+    let engine = Engine::open(&args.file, EngineOptions::default())?;
     if dataset.len() as u64 != args.records {
         return Err(format!(
             "scan found {} records, expected {}",
@@ -570,17 +610,17 @@ fn run_read(args: &ReadArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     // ---- report ----
     let stats = engine.close(true)?;
-    println!(
+    out_line(format_args!(
         "write           : {written} records in {:.3} s ({:.0} records/s), \
          {:.1} MiB file, {} data pages",
         write_secs,
         written as f64 / write_secs.max(f64::MIN_POSITIVE),
         file_bytes as f64 / (1u64 << 20) as f64,
         stats.pages_flushed,
-    );
-    asof_stats.print("as-of");
-    latest_stats.print("latest");
-    scan_stats.print("entity-scan");
+    ))?;
+    asof_stats.print("as-of")?;
+    latest_stats.print("latest")?;
+    scan_stats.print("entity-scan")?;
 
     let json = format!(
         "{{\n  \"engine\": \"chronodb\",\n  \"records\": {},\n  \"entities\": {},\n  \
@@ -608,8 +648,10 @@ fn run_read(args: &ReadArgs) -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| out_dir.join("chronodb.json"));
     fs::write(&json_path, &json)?;
 
-    println!("latency method  : per-call `Instant`, in-process, payload materialised");
-    println!("artifact dir    : {}", out_dir.display());
-    println!("json            : {}", json_path.display());
+    out_line(
+        "latency method  : per-call `Instant`, in-process, CRC32-C verified (zero-copy single-page Cow::Borrowed)",
+    )?;
+    out_line(format_args!("artifact dir    : {}", out_dir.display()))?;
+    out_line(format_args!("json            : {}", json_path.display()))?;
     Ok(())
 }

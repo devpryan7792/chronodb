@@ -4,7 +4,7 @@
   <h3>Append-only versioned records — ask any entity what it looked like at any moment, in half a microsecond.</h3>
 
   <a href="https://github.com/devpryan7792/chronodb/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/devpryan7792/chronodb/ci.yml?style=flat-square&amp;label=CI&amp;logo=githubactions&amp;logoColor=white"></a>
-  <img alt="Tests" src="https://img.shields.io/badge/tests-98-2dd4bf?style=flat-square&amp;logo=github&amp;logoColor=white">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-126-2dd4bf?style=flat-square&amp;logo=github&amp;logoColor=white">
   <img alt="Rust 1.80+" src="https://img.shields.io/badge/rust-1.80%2B-dea584?style=flat-square&amp;logo=rust&amp;logoColor=black">
   <img alt="Dependencies" src="https://img.shields.io/badge/dependencies-4-818cf8?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-97ca00?style=flat-square">
@@ -34,7 +34,7 @@ assert_eq!(past.payload(), b"temperature=21.4");   // time travel, zero-copy
 | 🪶 **Zero-copy reads** | payloads are borrowed slices of the mapping; page-spanning records are reassembled into `Cow::Owned` |
 | 🛡️ **Crash safe** | pages are `fdatasync`ed before their appends are acked and parent directories are `fsync`ed on creation; default `open()` fails closed on corruption, `OpenOptions { repair: true }` truncates torn tails; tested with a `SIGKILL` harness + 120-case deterministic tail-damage suite |
 | 🔒 **Verified data** | CRC32-C over every page and record — SSE 4.2 runtime dispatch with a slicing-by-8 fallback |
-| 🧵 **One writer, many readers** | producers serialize on `submit_lock` into a lock-free SPSC ring, a single writer packs pages, readers take sharded `RwLock`s over the dense in-memory radix index and mmap region list |
+| 🧵 **One writer, many readers** | producers serialize on `submit_lock` into a lock-free cache-line-padded SPSC ring (raw-pointer disjoint writes, panic guard), a single writer packs pages, readers take sharded `RwLock`s (SplitMix64-hashed across 256 shards) over the dense in-memory radix index and binary-searched mmap region list |
 | 🗑️ **Deletes that travel** | tombstones are versioned records too: `get_as_of` returns `None` after a delete, `get_latest` lets you tell *deleted* from *never seen* |
 | 📦 **Tiny surface** | 4 dependencies (`byteorder`, `thiserror`, `parking_lot`, `libc`), MSRV 1.80, no build scripts |
 | 🧰 **Batteries included** | `chronodb` benchmark harnesses + `chronoctl` inspect/verify/recover/tail/query |
@@ -64,7 +64,7 @@ python3 bench/compare_read.py --duckdb-python /tmp/duckvenv/bin/python
 python3 bench/render_charts.py           # regenerate the chart above
 ```
 
-ChronoDB is timed in-process (Rust); SQLite and DuckDB include the Python client round-trip, which makes the comparison conservative for them. DuckDB's planner serves this workload with a sequential scan (`EXPLAIN ANALYZE`-verified) — it is included for completeness, not as a point-read baseline.
+ChronoDB is timed in-process in Rust (CRC32-C verified, zero-copy `Cow::Borrowed` for single-page records); SQLite (default 2 MiB `cache_size` on a 20.4 MiB file) and DuckDB include the Python client round-trip while ChronoDB keeps its full dense index in RAM. Runs are on `tmpfs` (no block-layer flush latency). The recorded `2026-10-19` JSON predates SplitMix64 index-shard hashing (sequential IDs collided on shard 0). DuckDB's planner serves this workload with a sequential scan (`EXPLAIN ANALYZE`-verified) — it is included for completeness, not as a point-read baseline.
 </details>
 
 ## 🚀 Quick start
@@ -82,7 +82,7 @@ closed      -> committed lsn 2, durable lsn 2, 2 data pages
 reopened    -> temperature=19.8 (as of 1700000001000000000 ns)
 ```
 
-Appends are acked by policy — `Durability::PerBatch` (default) waits for `fdatasync`, `Durability::OnSync` acks as soon as the page is written. `append` stamps records from the wall clock (clamped monotonic); `append_at` uses an explicit timestamp that must exceed everything committed so far.
+Appends are acked by policy — `Durability::PerBatch` (default) waits for `fdatasync`, `Durability::OnSync` acks as soon as the page is written. `append` stamps records from the wall clock (clamped monotonic); `append_at` uses an explicit timestamp that must exceed everything committed so far (`timestamp_ns == 0` is accepted on an empty database; `u64::MAX` saturates the clock and rejects subsequent appends). `Engine::open` enforces `O_DIRECT` automatically whenever the superblock's `SB_FLAG_STRICT_DIRECT_IO` flag is set.
 
 ## 🧠 How it works
 
@@ -92,7 +92,7 @@ flowchart LR
     B --> C["writer thread<br/>page packer → pwrite (opt-in O_DIRECT) → fdatasync"]
     C --> D[("events.cdb<br/>superblock · 4 KiB pages · CRC32-C")]
     D --> E["mmap regions<br/>zero-copy single-page slices"]
-    E --> F["dense radix index<br/>256 shards · in-memory"]
+    E --> F["dense radix index<br/>256 SplitMix64 shards · in-memory"]
     F --> G["get_as_of · get_latest · scan_history"]
 ```
 
@@ -135,7 +135,7 @@ chronoctl query   <file> --id <uuid|hex|dec> [--as-of <rfc3339|unix-ns>]
 ## 🧪 Testing
 
 ```sh
-cargo test --locked                  # 98 tests, debug
+cargo test --locked                  # 126 tests passed, 2 ignored helpers, debug
 cargo test --locked --release        # same suite, optimised
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
@@ -150,7 +150,8 @@ cargo fmt --check
 | `tests/write_path.rs` | ring + writer semantics, both durability policies, batching, concurrency |
 | `tests/read_path.rs` | as-of/latest/history resolution, tombstone filtering, mmap growth |
 | `tests/recovery.rs` | torn tails, bit flips, partial pages, tombstone and cursor resume |
-| `tests/crash_recovery.rs` | `SIGKILL` completeness + the 120-case tail-damage fuzzer |
+| `tests/crash_recovery.rs` | `SIGKILL` completeness (on `tmpfs`) + the 120-case deterministic tail-damage harness |
+| `tests/remediation_regressions.rs`, `tests/remediation_cli.rs` | midpoint & wrap deadlocks, `EFBIG` writer poisoning, scanner underflow & validate-before-emit, `ts==0` & `u64::MAX` batch atomicity, `MmapManager` `LOCK_SH`, `strict_direct_io` reopen, `scan_history` binary search, CLI `SIGPIPE` / overflow / unknown flags |
 | `tests/cli_query.rs`, `tests/cli_recover.rs` | `chronoctl` end to end |
 </details>
 

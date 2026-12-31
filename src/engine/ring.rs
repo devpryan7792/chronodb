@@ -21,8 +21,8 @@
 //! * `CLOSE` — the worker drains, performs the final flush (+`fdatasync`
 //!   unless abandoned) and exits.
 
-use std::cell::UnsafeCell;
 use std::collections::VecDeque;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,7 +34,11 @@ use parking_lot::{Condvar, Mutex};
 use crate::error::{ChronoError, Result};
 use crate::index::{EntityIndex, MmapManager, SparseIndexEntry};
 use crate::storage::file::now_ns;
+use crate::storage::page::PAGE_SIZE_U64;
 use crate::storage::writer::{AppendOutcome, PageWriter, StagedRecord, WriterOptions};
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
 
 // ---------------------------------------------------------------------------
 // frames
@@ -52,6 +56,9 @@ pub mod frame {
     pub const CLOSE: u32 = 4;
     /// Padding when the tail would straddle the wrap.
     pub const PAD: u32 = 5;
+    /// Body is `[u64 record_count]`: marks start of an atomic batch so the
+    /// worker never splits `BATCH_BEGIN..BATCH_END` across two flushes.
+    pub const BATCH_BEGIN: u32 = 6;
 }
 
 const FRAME_HEADER: usize = 8;
@@ -141,39 +148,71 @@ impl RecordFrame<'_> {
 // ---------------------------------------------------------------------------
 
 /// Lock-free SPSC byte ring. `write_frame` is producer-only, `drain`
-/// consumer-only; both access disjoint byte ranges enforced by the cursor
-/// protocol (`tail - head ≤ capacity`), which is the standard safety argument
-/// for this data structure.
+/// consumer-only; both access strictly disjoint byte ranges via raw `*mut u8`
+/// pointers enforced by the cursor protocol (`tail - head ≤ capacity`), never
+/// materialising an aliased `&mut [u8]` over the whole backing allocation.
 pub struct SpscRing {
-    buf: UnsafeCell<Box<[u8]>>,
-    /// `capacity() - 1`
+    ptr: *mut u8,
+    cap: usize,
+    /// `cap - 1`
     mask: usize,
-    head: AtomicUsize,
-    tail: AtomicUsize,
+    head: CachePadded<AtomicUsize>,
+    tail: CachePadded<AtomicUsize>,
 }
 
-// SAFETY: the data path is a classic SPSC ring; producer and consumer touch
-// disjoint byte ranges whose disjointness follows from the cursor protocol
-// (`tail - head ≤ capacity`), ordered by Acquire/Release on `head`/`tail`.
+/// Outcome of checking/preparing contiguous free space at the ring tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContigStatus {
+    Ready,
+    EmittedPad,
+    Full,
+}
+
+/// Control returned by [`SpscRing::drain_with`] callbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainAction {
+    Continue,
+    StopAfter,
+    Defer,
+}
+
+// SAFETY: `ptr` owns a heap allocation of `cap` bytes freed once in `Drop`;
+// producer and consumer read/write strictly disjoint byte ranges ordered by
+// Acquire/Release on `head`/`tail`.
+unsafe impl Send for SpscRing {}
 unsafe impl Sync for SpscRing {}
+
+impl Drop for SpscRing {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` and `cap` came from `Box<[u8]>` in `with_capacity_pow2`.
+        unsafe {
+            drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+                self.ptr, self.cap,
+            )));
+        }
+    }
+}
 
 impl SpscRing {
     /// Capacity rounded up to the next power of two ≥ `max(min_bytes, 64)`,
     /// so the wrap logic is exercised even in tiny unit tests.
     pub fn with_capacity_pow2(min_bytes: usize) -> Self {
         let cap = 64usize.max(min_bytes).next_power_of_two();
-        let buf = vec![0u8; cap].into_boxed_slice();
+        let mut boxed = vec![0u8; cap].into_boxed_slice();
+        let ptr = boxed.as_mut_ptr();
+        std::mem::forget(boxed);
         Self {
-            buf: UnsafeCell::new(buf),
+            ptr,
+            cap,
             mask: cap - 1,
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
+            head: CachePadded(AtomicUsize::new(0)),
+            tail: CachePadded(AtomicUsize::new(0)),
         }
     }
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.mask + 1
+        self.cap
     }
 
     /// Bytes one frame occupies: header plus 8-aligned body.
@@ -184,63 +223,114 @@ impl SpscRing {
 
     #[inline]
     pub fn available(&self) -> usize {
-        let head = self.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Acquire);
-        self.capacity().saturating_sub(tail.wrapping_sub(head))
+        let head = self.head.0.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        self.cap.saturating_sub(tail.wrapping_sub(head))
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.head.load(Ordering::Acquire) == self.tail.load(Ordering::Acquire)
+        self.head.0.load(Ordering::Acquire) == self.tail.0.load(Ordering::Acquire)
     }
 
     // -- producer (exactly one caller at a time — the engine serialises) ------
 
-    /// Tries to publish one `kind` frame. `false` ⇒ ring full; publish again
-    /// once the consumer advanced `head`.
+    /// Writes a `PAD` frame covering `[idx, cap)` and advances `tail` to wrap.
+    /// Caller must ensure `used + contig <= cap` and `contig >= FRAME_HEADER`.
+    #[inline]
+    fn write_pad(&self, tail: usize, idx: usize, contig: usize) {
+        debug_assert!(contig >= FRAME_HEADER);
+        let padded = (contig - FRAME_HEADER) as u32;
+        let mut hdr = [0u8; FRAME_HEADER];
+        LE::write_u32(&mut hdr[0..4], padded);
+        LE::write_u32(&mut hdr[4..FRAME_HEADER], frame::PAD);
+        // SAFETY: producer exclusively owns `[idx, idx + contig)`.
+        unsafe {
+            ptr::copy_nonoverlapping(hdr.as_ptr(), self.ptr.add(idx), FRAME_HEADER);
+        }
+        self.tail
+            .0
+            .store(tail.wrapping_add(contig), Ordering::Release);
+    }
+
+    /// Ensures `total` contiguous bytes are available at `tail`, emitting a
+    /// `PAD` frame to wrap an empty or non-wrapping tail so a frame of size up
+    /// to `capacity()` never deadlocks at the midpoint of an empty ring.
+    fn prepare_contiguous(&self, total: usize) -> ContigStatus {
+        if total > self.cap {
+            return ContigStatus::Full;
+        }
+        let head = self.head.0.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Relaxed);
+        let used = tail.wrapping_sub(head);
+        let avail = self.cap.saturating_sub(used);
+        let idx = tail & self.mask;
+        let contig = self.cap - idx;
+        if avail >= total && (idx == 0 || total <= contig) {
+            return ContigStatus::Ready;
+        }
+        if idx != 0 && total > contig && used.saturating_add(contig) <= self.cap {
+            self.write_pad(tail, idx, contig);
+            return ContigStatus::EmittedPad;
+        }
+        ContigStatus::Full
+    }
+
+    /// Tries to publish one `kind` frame. `false` ⇒ ring full (or a `PAD`
+    /// wrap marker was emitted so the consumer can advance `head` to index 0).
     pub fn write_frame(&self, kind: u32, body: &[u8]) -> bool {
         let total = Self::frame_bytes(body.len());
-        if total > self.capacity() {
+        if total > self.cap {
             return false; // can never fit, not even alone
         }
-        let head = self.head.load(Ordering::Acquire);
-        let mut tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.0.load(Ordering::Acquire);
+        let mut tail = self.tail.0.load(Ordering::Relaxed);
 
         let used = tail.wrapping_sub(head);
-        let avail = self.capacity().saturating_sub(used);
+        let avail = self.cap.saturating_sub(used);
         if avail < total {
             return false;
         }
 
         // Wrap handling: publish a PAD frame and restart at index 0 first.
         let mut idx = tail & self.mask;
-        let contig = self.capacity() - idx;
+        let contig = self.cap - idx;
         if idx != 0 && total > contig {
-            // Room check *including* the PAD frame; deferring the wrap when
-            // the payload does not fit behind it keeps head/tail exact.
-            if self.capacity().saturating_sub(used + contig) < total {
+            if self.cap.saturating_sub(used.saturating_add(contig)) < total {
+                // If `[idx, cap)` is free (e.g. an empty ring parked at its
+                // exact midpoint with a max-sized frame), emit the PAD marker
+                // now and let the consumer skip it to reset `idx` to 0.
+                if used.saturating_add(contig) <= self.cap {
+                    self.write_pad(tail, idx, contig);
+                }
                 return false;
             }
-            debug_assert!(contig >= FRAME_HEADER);
-            let padded = contig - FRAME_HEADER;
-            let buf: &mut [u8] = unsafe { &mut *self.buf.get() };
-            LE::write_u32(&mut buf[idx..idx + 4], padded as u32);
-            LE::write_u32(&mut buf[idx + 4..idx + FRAME_HEADER], frame::PAD);
+            self.write_pad(tail, idx, contig);
             tail = tail.wrapping_add(contig);
             idx = 0;
-            self.tail.store(tail, Ordering::Release);
         }
 
-        let buf: &mut [u8] = unsafe { &mut *self.buf.get() };
-        LE::write_u32(&mut buf[idx..idx + 4], body.len() as u32);
-        LE::write_u32(&mut buf[idx + 4..idx + FRAME_HEADER], kind);
+        let mut hdr = [0u8; FRAME_HEADER];
+        LE::write_u32(&mut hdr[0..4], body.len() as u32);
+        LE::write_u32(&mut hdr[4..FRAME_HEADER], kind);
         let body_at = idx + FRAME_HEADER;
-        buf[body_at..body_at + body.len()].copy_from_slice(body);
-        // alignment padding is zeroed so partial reads stay deterministic
-        let pad_end = (body_at + align8(body.len())).min(self.capacity());
-        buf[body_at + body.len()..pad_end].fill(0);
+        let aligned_body = align8(body.len());
+        // SAFETY: producer exclusively owns `[idx, idx + total)` and never
+        // forms a `&mut [u8]` reference over the rest of the buffer.
+        unsafe {
+            ptr::copy_nonoverlapping(hdr.as_ptr(), self.ptr.add(idx), FRAME_HEADER);
+            if !body.is_empty() {
+                ptr::copy_nonoverlapping(body.as_ptr(), self.ptr.add(body_at), body.len());
+            }
+            if aligned_body > body.len() {
+                let pad_len = aligned_body - body.len();
+                ptr::write_bytes(self.ptr.add(body_at + body.len()), 0, pad_len);
+            }
+        }
 
-        self.tail.store(tail.wrapping_add(total), Ordering::Release);
+        self.tail
+            .0
+            .store(tail.wrapping_add(total), Ordering::Release);
         true
     }
 
@@ -253,38 +343,67 @@ impl SpscRing {
     where
         F: FnMut(u32, &[u8]) -> Result<bool>,
     {
+        self.drain_with(max_frames, &mut |kind, body, _handled| {
+            let proceed = f(kind, body)?;
+            Ok((
+                if proceed {
+                    DrainAction::Continue
+                } else {
+                    DrainAction::StopAfter
+                },
+                true,
+            ))
+        })
+    }
+
+    /// Internal drain with `Defer` (leave frame unconsumed) and explicit
+    /// control-frame budget accounting (so `BATCH_BEGIN`/`BATCH_END` never
+    /// split an atomic batch across two flushes).
+    fn drain_with<F>(&self, max_frames: usize, f: &mut F) -> Result<usize>
+    where
+        F: FnMut(u32, &[u8], usize) -> Result<(DrainAction, bool)>,
+    {
         let mut handled: usize = 0;
+        let mut in_atomic_batch = false;
         loop {
-            let head = self.head.load(Ordering::Relaxed);
-            let tail = self.tail.load(Ordering::Acquire);
-            if head == tail || handled >= max_frames {
+            let head = self.head.0.load(Ordering::Relaxed);
+            let tail = self.tail.0.load(Ordering::Acquire);
+            if head == tail || (!in_atomic_batch && handled >= max_frames) {
                 return Ok(handled);
             }
             let idx = head & self.mask;
-            // The frame bytes at head..head+len were published before `tail`
-            // moved; only the consumer (this thread) will touch them until
-            // head advances, so reading the disjoint slot through a raw
-            // pointer is safe.
-            let base: *const u8 = unsafe { (*self.buf.get()).as_ptr() };
-            let header = unsafe { std::slice::from_raw_parts(base.add(idx), FRAME_HEADER) };
+            // SAFETY: `[idx, idx + FRAME_HEADER + body_len)` was published
+            // before `tail` moved and stays exclusively consumer-owned until
+            // `head` advances below.
+            let header = unsafe { std::slice::from_raw_parts(self.ptr.add(idx), FRAME_HEADER) };
             let body_len = LE::read_u32(&header[0..4]) as usize;
             let kind = LE::read_u32(&header[4..FRAME_HEADER]);
             if kind == frame::PAD {
-                self.head.store(
+                self.head.0.store(
                     head.wrapping_add(FRAME_HEADER + body_len),
                     Ordering::Release,
                 );
                 continue;
             }
             let body =
-                unsafe { std::slice::from_raw_parts(base.add(idx + FRAME_HEADER), body_len) };
-            let proceed = f(kind, body)?;
-            self.head.store(
+                unsafe { std::slice::from_raw_parts(self.ptr.add(idx + FRAME_HEADER), body_len) };
+            let (action, count_it) = f(kind, body, handled)?;
+            if action == DrainAction::Defer {
+                return Ok(handled);
+            }
+            if kind == frame::BATCH_BEGIN {
+                in_atomic_batch = true;
+            } else if kind == frame::BATCH_END {
+                in_atomic_batch = false;
+            }
+            self.head.0.store(
                 head.wrapping_add(FRAME_HEADER + align8(body_len)),
                 Ordering::Release,
             );
-            handled += 1;
-            if !proceed {
+            if count_it {
+                handled += 1;
+            }
+            if action == DrainAction::StopAfter {
                 return Ok(handled);
             }
         }
@@ -307,6 +426,7 @@ pub const ERR_CLOSED: u32 = 4;
 
 /// Auxiliary word 1 (e.g. rejected payload size).
 /// Auxiliary word 2 (e.g. configured payload cap).
+#[repr(align(64))]
 struct AckSlot {
     /// RECORD: assigned LSN. SYNC: durable LSN.
     lsn: AtomicU64,
@@ -418,6 +538,30 @@ impl Default for ChannelOptions {
 /// Outcome carried by the worker into a slab slot.
 type AckOutcome = Result<u64, (u32, u64, u64)>;
 
+/// Validates write-channel options before allocating buffers or spawning the
+/// writer thread.
+pub fn validate_channel_options(opts: &ChannelOptions) -> Result<()> {
+    if opts.max_batch_records == 0 {
+        return Err(ChronoError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "max_batch_records must be >= 1",
+        )));
+    }
+    if opts.writer.write_batch_pages == 0 {
+        return Err(ChronoError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "write_batch_pages must be >= 1",
+        )));
+    }
+    if opts.writer.max_record_payload > u32::MAX as usize {
+        return Err(ChronoError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "max_record_payload exceeds u32::MAX",
+        )));
+    }
+    Ok(())
+}
+
 /// Shared channel state: ring + ack slab + cursors + wait queues.
 pub struct Chain {
     ring: SpscRing,
@@ -449,10 +593,13 @@ pub struct Chain {
     /// Set when the caller wants a close *without* the final fdatasync.
     abandoning: AtomicBool,
 
-    committed_lsn: AtomicU64,
-    durable_lsn: AtomicU64,
-    pages_flushed: AtomicU64,
-    last_ts: AtomicU64,
+    committed_lsn: CachePadded<AtomicU64>,
+    durable_lsn: CachePadded<AtomicU64>,
+    pages_flushed: CachePadded<AtomicU64>,
+    last_ts: CachePadded<AtomicU64>,
+    /// Distinguishes an empty database (`false`) from one whose first record
+    /// legitimately carried `timestamp_ns == 0` (`true`).
+    has_ts: AtomicBool,
     /// First fatal error that stopped the worker.
     failure: Mutex<Option<ChronoError>>,
 }
@@ -480,6 +627,10 @@ impl Chain {
     /// Builds a chain whose published cursors start at recovered values
     /// instead of zero (used by [`crate::engine::Engine::open`]).
     pub fn with_state(opts: &ChannelOptions, state: ChainState) -> Self {
+        assert!(
+            opts.max_batch_records >= 1,
+            "max_batch_records must be >= 1"
+        );
         let slab_len = opts.ack_slab.max(64).next_power_of_two();
         let slab = (0..slab_len).map(|_| AckSlot::fresh()).collect::<Vec<_>>();
         Self {
@@ -499,10 +650,11 @@ impl Chain {
             closed: AtomicBool::new(false),
             worker_done: AtomicBool::new(false),
             abandoning: AtomicBool::new(false),
-            committed_lsn: AtomicU64::new(state.committed_lsn),
-            durable_lsn: AtomicU64::new(state.durable_lsn),
-            pages_flushed: AtomicU64::new(state.pages_flushed),
-            last_ts: AtomicU64::new(state.last_ts),
+            committed_lsn: CachePadded(AtomicU64::new(state.committed_lsn)),
+            durable_lsn: CachePadded(AtomicU64::new(state.durable_lsn)),
+            pages_flushed: CachePadded(AtomicU64::new(state.pages_flushed)),
+            last_ts: CachePadded(AtomicU64::new(state.last_ts)),
+            has_ts: AtomicBool::new(state.last_ts > 0 || state.committed_lsn > 0),
             failure: Mutex::new(None),
         }
     }
@@ -511,17 +663,17 @@ impl Chain {
 
     #[inline]
     pub fn committed_lsn(&self) -> u64 {
-        self.committed_lsn.load(Ordering::Acquire)
+        self.committed_lsn.0.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn durable_lsn(&self) -> u64 {
-        self.durable_lsn.load(Ordering::Acquire)
+        self.durable_lsn.0.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn pages_flushed(&self) -> u64 {
-        self.pages_flushed.load(Ordering::Acquire)
+        self.pages_flushed.0.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -537,7 +689,7 @@ impl Chain {
     /// Seconds of `last_ts` — exposed for tests.
     #[inline]
     pub fn last_ts(&self) -> u64 {
-        self.last_ts.load(Ordering::Acquire)
+        self.last_ts.0.load(Ordering::Acquire)
     }
 
     /// The first fatal error observed by the worker, rendered for reporting.
@@ -564,8 +716,9 @@ impl Chain {
     /// after the frame is accepted.
     #[inline]
     fn peek_time_next(&self, wall_now: u64) -> Result<u64> {
-        let prev = self.last_ts.load(Ordering::Acquire);
-        if wall_now > prev {
+        let has_ts = self.has_ts.load(Ordering::Acquire);
+        let prev = self.last_ts.0.load(Ordering::Acquire);
+        if !has_ts || wall_now > prev {
             Ok(wall_now)
         } else {
             prev.checked_add(1)
@@ -576,11 +729,44 @@ impl Chain {
         }
     }
 
+    /// Reserves a contiguous ascending range of `count` timestamps upfront
+    /// without mutating `last_ts` or `has_ts`.
+    fn peek_time_range(&self, wall_now: u64, count: usize) -> Result<u64> {
+        debug_assert!(count > 0);
+        let span = (count - 1) as u64;
+        let has_ts = self.has_ts.load(Ordering::Acquire);
+        let prev = self.last_ts.0.load(Ordering::Acquire);
+        if !has_ts {
+            return Ok(if wall_now.checked_add(span).is_some() {
+                wall_now
+            } else {
+                0
+            });
+        }
+        if wall_now > prev && wall_now.checked_add(span).is_some() {
+            return Ok(wall_now);
+        }
+        let start = prev
+            .checked_add(1)
+            .ok_or(ChronoError::NonMonotonicTimestamp {
+                previous: prev,
+                current: prev,
+            })?;
+        if start.checked_add(span).is_none() {
+            return Err(ChronoError::NonMonotonicTimestamp {
+                previous: prev,
+                current: prev,
+            });
+        }
+        Ok(start)
+    }
+
     /// Validates an explicit timestamp without mutating `last_ts`.
     #[inline]
     fn validate_time_exact(&self, ts: u64) -> Result<u64> {
-        let prev = self.last_ts.load(Ordering::Acquire);
-        if ts <= prev {
+        let has_ts = self.has_ts.load(Ordering::Acquire);
+        let prev = self.last_ts.0.load(Ordering::Acquire);
+        if has_ts && ts <= prev {
             return Err(ChronoError::NonMonotonicTimestamp {
                 previous: prev,
                 current: ts,
@@ -591,7 +777,8 @@ impl Chain {
 
     #[inline]
     fn commit_time(&self, ts: u64) {
-        self.last_ts.store(ts, Ordering::Release);
+        self.last_ts.0.store(ts, Ordering::Release);
+        self.has_ts.store(true, Ordering::Release);
     }
 
     /// Validates a payload against both the writer payload cap and the ring
@@ -666,7 +853,8 @@ impl Chain {
         }
     }
 
-    /// Publishes one frame; parks on `space_cv` when the ring is full.
+    /// Publishes one frame; parks on `space_cv` when the ring is full or
+    /// after emitting a `PAD` wrap marker.
     fn push_frame(&self, kind: u32, body: &[u8]) -> Result<()> {
         let need = SpscRing::frame_bytes(body.len());
         if need > self.ring.capacity() {
@@ -675,18 +863,45 @@ impl Chain {
                 max: self.ring.capacity() - SpscRing::frame_bytes(0),
             });
         }
+        if self.ring.write_frame(kind, body) {
+            return Ok(());
+        }
+        // Wake the consumer immediately (e.g. to drain or skip a PAD marker)
+        // before checking again under `space_lock` so no wakeup can be lost.
+        self.notify_wake();
+        let mut guard = self.space_lock.lock();
         while !self.ring.write_frame(kind, body) {
             if self.is_closed() || self.worker_done() {
-                return Err(ChronoError::EngineClosed);
+                return Err(self.closed_failure());
             }
-            // Park on the dedicated space lock: `submit_lock` is held by the
-            // caller across the whole push, which is exactly what preserves
-            // the ring's single-producer property.
-            let mut guard = self.space_lock.lock();
+            self.notify_wake();
             self.space_cv
                 .wait_for(&mut guard, Duration::from_millis(10));
         }
         Ok(())
+    }
+
+    /// Waits until `total_bytes` fit contiguously at the ring tail (emitting a
+    /// `PAD` wrap marker and waking the worker if needed). Caller must hold
+    /// `submit_lock` and ensure `total_bytes <= self.ring.capacity()`.
+    fn wait_ring_contiguous(&self, total_bytes: usize) -> Result<()> {
+        if self.ring.prepare_contiguous(total_bytes) == ContigStatus::Ready {
+            return Ok(());
+        }
+        self.notify_wake();
+        let mut sg = self.space_lock.lock();
+        loop {
+            match self.ring.prepare_contiguous(total_bytes) {
+                ContigStatus::Ready => return Ok(()),
+                ContigStatus::EmittedPad | ContigStatus::Full => {
+                    if self.is_closed() || self.worker_done() {
+                        return Err(self.closed_failure());
+                    }
+                    self.notify_wake();
+                    self.space_cv.wait_for(&mut sg, Duration::from_millis(10));
+                }
+            }
+        }
     }
 
     fn closed_failure(&self) -> ChronoError {
@@ -744,117 +959,116 @@ impl Chain {
     }
 
     /// Submits a batch of `(entity, payload)` pairs atomically relative to
-    /// the write pipeline: the worker flushes everything up to the batch end
-    /// marker in one position. Batches larger than `max_batch_records` are
-    /// chunked (each chunk is one atomic unit). An empty batch is a no-op.
+    /// the write pipeline: every item's payload size and timestamp range are
+    /// validated BEFORE any record is written, and each chunk (bounded by
+    /// `max_batch_records`, ack slab size, and ring capacity) is framed with
+    /// `BATCH_BEGIN`..`BATCH_END` so the worker never splits it across flushes.
     pub fn submit_batch(&self, items: &[(u128, &[u8])]) -> Result<Vec<u64>> {
-        let mut lsns = Vec::with_capacity(items.len());
-        for chunk in items.chunks(self.max_batch_records.max(1)) {
-            lsns.extend(self.submit_batch_chunk(chunk)?);
+        if items.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(lsns)
-    }
-
-    /// One atomic chunk: pre-validates every item before mutating the ring
-    /// or `last_ts`, then pushes records + `BATCH_END` under a single submit
-    /// lock. When the whole chunk fits in the ring capacity, it also waits
-    /// for enough contiguous ring space upfront so the entire chunk publishes
-    /// without partial-batch commits.
-    fn submit_batch_chunk(&self, chunk: &[(u128, &[u8])]) -> Result<Vec<u64>> {
         let guard = self.submit_lock.lock();
-        if self.is_closed() {
+        if self.is_closed() || self.worker_done() {
             return Err(self.closed_failure());
         }
-        let mut total_bytes = SpscRing::frame_bytes(0); // BATCH_END
-        for &(_, payload) in chunk {
-            self.validate_payload_size(payload.len())?;
-            total_bytes = total_bytes.saturating_add(SpscRing::frame_bytes(
-                RecordFrame::WIRE_HEADER + payload.len(),
-            ));
-        }
-        // Reserve full ring space before pushing record 0 when the chunk can
-        // fit simultaneously in the ring.
-        if total_bytes <= self.ring.capacity() {
-            while self.ring.available() < total_bytes {
-                if self.is_closed() || self.worker_done() {
-                    return Err(self.closed_failure());
-                }
-                let mut sg = self.space_lock.lock();
-                self.space_cv.wait_for(&mut sg, Duration::from_millis(10));
-            }
-        }
-        let mut tickets = Vec::with_capacity(chunk.len());
-        let mut committed_any = false;
-        for (entity_id, payload) in chunk {
-            let ts = match self.peek_time_next(now_ns()) {
-                Ok(t) => t,
-                Err(e) => {
-                    if committed_any {
-                        let _ = self.push_frame(frame::BATCH_END, &[]);
-                        drop(guard);
-                        self.notify_wake();
-                        for t in tickets {
-                            let _ = self.wait_ack(t);
-                        }
-                    }
-                    return Err(e);
-                }
-            };
-            let ticket = match self.take_ticket() {
-                Ok(t) => t,
-                Err(e) => {
-                    if committed_any {
-                        let _ = self.push_frame(frame::BATCH_END, &[]);
-                        drop(guard);
-                        self.notify_wake();
-                        for t in tickets {
-                            let _ = self.wait_ack(t);
-                        }
-                    }
-                    return Err(e);
-                }
-            };
-            let frame = RecordFrame {
-                ticket: ticket as u64,
-                timestamp_ns: ts,
-                entity_id: *entity_id,
-                schema_version: 0,
-                flags: 0,
-                payload,
-            };
-            let mut body = vec![0u8; frame.wire_len()];
-            frame.encode_into(&mut body);
-            if let Err(e) = self.push_frame(frame::RECORD, &body) {
-                self.slab[ticket].complete(Err((ERR_CLOSED, 0, 0)));
-                if committed_any {
-                    drop(guard);
-                    self.notify_wake();
-                    for t in tickets {
-                        let _ = self.wait_ack(t);
-                    }
-                }
-                return Err(e);
-            }
-            self.commit_time(ts);
-            committed_any = true;
-            tickets.push(ticket);
-        }
-        if let Err(e) = self.push_frame(frame::BATCH_END, &[]) {
-            drop(guard);
-            self.notify_wake();
-            for t in &tickets {
-                let _ = self.wait_ack(*t);
-            }
-            return Err(e);
-        }
-        drop(guard);
-        self.notify_wake();
 
-        let mut lsns = Vec::with_capacity(tickets.len());
-        for ticket in tickets {
-            lsns.push(self.wait_ack(ticket)?);
+        let framing_overhead = SpscRing::frame_bytes(8) + SpscRing::frame_bytes(0); // BATCH_BEGIN + BATCH_END
+        let ring_cap = self.ring.capacity();
+        let max_chunk_items = self.max_batch_records.min(self.slab_mask + 1);
+        for &(_, payload) in items {
+            self.validate_payload_size(payload.len())?;
+            let item_bytes = SpscRing::frame_bytes(RecordFrame::WIRE_HEADER + payload.len());
+            if framing_overhead.saturating_add(item_bytes) > ring_cap {
+                let max_payload = ring_cap.saturating_sub(
+                    framing_overhead + SpscRing::frame_bytes(RecordFrame::WIRE_HEADER),
+                );
+                return Err(ChronoError::RecordTooLarge {
+                    size: payload.len(),
+                    max: max_payload,
+                });
+            }
         }
-        Ok(lsns)
+        let base_ts = self.peek_time_range(now_ns(), items.len())?;
+
+        // Partition into chunks guaranteed to fit contiguously in the ring,
+        // within `max_batch_records` and the ack slab capacity.
+        let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        while start < items.len() {
+            let mut end = start;
+            let mut total_bytes = framing_overhead;
+            while end < items.len() && (end - start) < max_chunk_items {
+                let item_bytes =
+                    SpscRing::frame_bytes(RecordFrame::WIRE_HEADER + items[end].1.len());
+                if total_bytes.saturating_add(item_bytes) > ring_cap {
+                    break;
+                }
+                total_bytes += item_bytes;
+                end += 1;
+            }
+            debug_assert!(end > start);
+            ranges.push((start, end, total_bytes));
+            start = end;
+        }
+
+        let mut all_lsns = Vec::with_capacity(items.len());
+        let mut chunk_tickets = Vec::new();
+        for (start, end, total_bytes) in ranges {
+            let chunk = &items[start..end];
+            self.wait_ring_contiguous(total_bytes)?;
+            chunk_tickets.clear();
+            chunk_tickets.reserve(chunk.len());
+            for _ in 0..chunk.len() {
+                match self.take_ticket() {
+                    Ok(t) => chunk_tickets.push(t),
+                    Err(e) => {
+                        for t in chunk_tickets.drain(..) {
+                            self.slab[t].complete(Err((ERR_CLOSED, 0, 0)));
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            let mut begin_body = [0u8; 8];
+            LE::write_u64(&mut begin_body[..], chunk.len() as u64);
+            let pushed_begin = self.ring.write_frame(frame::BATCH_BEGIN, &begin_body);
+            debug_assert!(pushed_begin, "contiguous space reserved upfront");
+            for (i, ((entity_id, payload), &ticket)) in
+                chunk.iter().zip(chunk_tickets.iter()).enumerate()
+            {
+                let frame = RecordFrame {
+                    ticket: ticket as u64,
+                    timestamp_ns: base_ts + (start + i) as u64,
+                    entity_id: *entity_id,
+                    schema_version: 0,
+                    flags: 0,
+                    payload,
+                };
+                let mut body = vec![0u8; frame.wire_len()];
+                frame.encode_into(&mut body);
+                let ok = self.ring.write_frame(frame::RECORD, &body);
+                debug_assert!(ok, "contiguous space reserved upfront");
+            }
+            let pushed_end = self.ring.write_frame(frame::BATCH_END, &[]);
+            debug_assert!(pushed_end, "contiguous space reserved upfront");
+            self.commit_time(base_ts + (end - 1) as u64);
+            self.notify_wake();
+
+            // Wait for this chunk only when another chunk follows so the ring
+            // frees up cleanly without holding onto extra ack slots.
+            if end < items.len() {
+                for &ticket in &chunk_tickets {
+                    all_lsns.push(self.wait_ack(ticket)?);
+                }
+            } else {
+                drop(guard);
+                for &ticket in &chunk_tickets {
+                    all_lsns.push(self.wait_ack(ticket)?);
+                }
+                return Ok(all_lsns);
+            }
+        }
+        Ok(all_lsns)
     }
 
     /// Submits the authoritative flush barrier; resolves to the durable LSN.
@@ -889,14 +1103,30 @@ impl Chain {
     }
 
     pub fn notify_space(&self) {
+        let _g = self.space_lock.lock();
         self.space_cv.notify_all();
+    }
+
+    fn mark_worker_done_and_notify(&self) {
+        self.worker_done.store(true, Ordering::Release);
+        {
+            let _g = self.ack_lock.lock();
+            self.ack_cv.notify_all();
+        }
+        {
+            let _g = self.wake_lock.lock();
+            self.wake_cv.notify_all();
+        }
+        {
+            let _g = self.space_lock.lock();
+            self.space_cv.notify_all();
+        }
     }
 
     // -- acks --------------------------------------------------------------------
 
-    /// Resolves a ticket. Long waits park on `ack_cv` with deadlines so a
-    /// wedged worker cannot hang a caller forever, but the fast path is a
-    /// short spin (acks complete within one worker batch).
+    /// Resolves a ticket. Long waits park on `ack_cv` with deadlines while
+    /// re-checking the slot predicate under `ack_lock` so no wakeup is lost.
     pub fn wait_ack(&self, ticket: usize) -> Result<u64> {
         let slot = &self.slab[ticket];
         let mut spins: u32 = 0;
@@ -905,6 +1135,9 @@ impl Chain {
                 ACK_DONE => return Ok(slot.lsn.load(Ordering::Acquire)),
                 ACK_FAILED => {
                     let code = slot.err.load(Ordering::Acquire);
+                    if code == ERR_IO {
+                        return Err(self.closed_failure());
+                    }
                     let aux = slot.aux.load(Ordering::Acquire);
                     let aux2 = slot.aux2.load(Ordering::Acquire);
                     return Err(AckSlot::map_code(code, aux, aux2));
@@ -921,13 +1154,31 @@ impl Chain {
                 continue;
             }
             let mut guard = self.ack_lock.lock();
+            // Re-check predicate while holding `ack_lock` to eliminate lost wakeups.
+            match slot.state.load(Ordering::Acquire) {
+                ACK_DONE => return Ok(slot.lsn.load(Ordering::Acquire)),
+                ACK_FAILED => {
+                    let code = slot.err.load(Ordering::Acquire);
+                    if code == ERR_IO {
+                        return Err(self.closed_failure());
+                    }
+                    let aux = slot.aux.load(Ordering::Acquire);
+                    let aux2 = slot.aux2.load(Ordering::Acquire);
+                    return Err(AckSlot::map_code(code, aux, aux2));
+                }
+                _ => {}
+            }
+            if self.worker_done() {
+                return Err(self.closed_failure());
+            }
             self.ack_cv.wait_for(&mut guard, Duration::from_millis(10));
         }
     }
 
-    /// Worker only: completes a ticket and wakes any waiter.
+    /// Worker only: completes a ticket and wakes any waiter under `ack_lock`.
     fn ack(&self, ticket: usize, outcome: AckOutcome) {
         self.slab[ticket].complete(outcome);
+        let _g = self.ack_lock.lock();
         self.ack_cv.notify_all();
     }
 
@@ -938,6 +1189,7 @@ impl Chain {
                 slot.complete(Err((code, 0, 0)));
             }
         }
+        let _g = self.ack_lock.lock();
         self.ack_cv.notify_all();
     }
 
@@ -973,6 +1225,22 @@ struct Handled {
     outcome: Result<AppendOutcome, (u32, u64, u64)>,
 }
 
+struct WorkerGuard {
+    chain: Arc<Chain>,
+    finished_cleanly: bool,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        if !self.finished_cleanly {
+            self.chain.store_failure(ChronoError::WriterFailed(
+                "the writer worker thread panicked".to_string(),
+            ));
+        }
+        self.chain.mark_worker_done_and_notify();
+    }
+}
+
 /// Spawns the single-writer thread. Takes ownership of the [`PageWriter`].
 pub fn spawn_worker(
     chain: Arc<Chain>,
@@ -980,6 +1248,7 @@ pub fn spawn_worker(
     opts: ChannelOptions,
     read: ReadSide,
 ) -> Result<std::thread::JoinHandle<()>, ChronoError> {
+    validate_channel_options(&opts)?;
     std::thread::Builder::new()
         .name("chronodb-writer".to_string())
         .spawn(move || worker_loop(chain, writer, opts, read))
@@ -991,6 +1260,10 @@ pub fn spawn_worker(
 }
 
 fn worker_loop(chain: Arc<Chain>, mut writer: PageWriter, opts: ChannelOptions, read: ReadSide) {
+    let mut guard = WorkerGuard {
+        chain: Arc::clone(&chain),
+        finished_cleanly: false,
+    };
     let mut fatal: Option<ChronoError> = None;
 
     'pipeline: loop {
@@ -1006,58 +1279,71 @@ fn worker_loop(chain: Arc<Chain>, mut writer: PageWriter, opts: ChannelOptions, 
         let mut sync_ticket: Option<usize> = None;
         let mut saw_close = false;
 
-        let drained = chain.ring.drain(opts.max_batch_records, &mut |kind, body| {
-            match kind {
-                frame::RECORD => {
-                    let frame = match RecordFrame::decode(body) {
-                        Ok(f) => f,
-                        Err(e) => return Err(e),
-                    };
-                    let ticket = frame.ticket as usize;
-                    let result = match writer.append_located(frame.as_staged()) {
-                        Ok(outcome) => Ok(outcome),
-                        Err(e) => {
-                            // Per-record rejections keep the engine alive.
-                            if let ChronoError::RecordTooLarge { size, max } = e {
-                                Err((ERR_TOO_LARGE, size as u64, max as u64))
-                            } else if let ChronoError::NonMonotonicTimestamp { previous, current } =
-                                e
-                            {
-                                Err((ERR_NON_MONOTONIC_TS, current, previous))
-                            } else {
-                                // Pack/I/O failure is fatal for the engine.
-                                return Err(e);
-                            }
+        let drained = chain
+            .ring
+            .drain_with(opts.max_batch_records, &mut |kind, body, already| {
+                match kind {
+                    frame::BATCH_BEGIN => {
+                        // Never mix a prior solo append into an atomic batch's
+                        // drain budget; defer until the next iteration starts
+                        // cleanly at `already == 0`.
+                        if already > 0 {
+                            return Ok((DrainAction::Defer, false));
                         }
-                    };
-                    handled.push_back(Handled {
-                        ticket,
-                        entity_id: frame.entity_id,
-                        timestamp_ns: frame.timestamp_ns,
-                        outcome: result,
-                    });
-                    Ok(true)
-                }
-                frame::SYNC => {
-                    if body.len() >= 8 {
-                        let ticket = LE::read_u64(&body[0..8]) as usize;
-                        sync_ticket = Some(ticket);
-                        Ok(false)
-                    } else {
-                        Err(ChronoError::CorruptRecord {
-                            offset: 0,
-                            reason: "sync frame without ticket".to_string(),
-                        })
+                        Ok((DrainAction::Continue, false))
                     }
+                    frame::RECORD => {
+                        let frame = match RecordFrame::decode(body) {
+                            Ok(f) => f,
+                            Err(e) => return Err(e),
+                        };
+                        let ticket = frame.ticket as usize;
+                        let result = match writer.append_located(frame.as_staged()) {
+                            Ok(outcome) => Ok(outcome),
+                            Err(e) => {
+                                // Per-record rejections keep the engine alive.
+                                if let ChronoError::RecordTooLarge { size, max } = e {
+                                    Err((ERR_TOO_LARGE, size as u64, max as u64))
+                                } else if let ChronoError::NonMonotonicTimestamp {
+                                    previous,
+                                    current,
+                                } = e
+                                {
+                                    Err((ERR_NON_MONOTONIC_TS, current, previous))
+                                } else {
+                                    // Pack/I/O failure is fatal for the engine.
+                                    return Err(e);
+                                }
+                            }
+                        };
+                        handled.push_back(Handled {
+                            ticket,
+                            entity_id: frame.entity_id,
+                            timestamp_ns: frame.timestamp_ns,
+                            outcome: result,
+                        });
+                        Ok((DrainAction::Continue, true))
+                    }
+                    frame::SYNC => {
+                        if body.len() >= 8 {
+                            let ticket = LE::read_u64(&body[0..8]) as usize;
+                            sync_ticket = Some(ticket);
+                            Ok((DrainAction::StopAfter, true))
+                        } else {
+                            Err(ChronoError::CorruptRecord {
+                                offset: 0,
+                                reason: "sync frame without ticket".to_string(),
+                            })
+                        }
+                    }
+                    frame::BATCH_END => Ok((DrainAction::StopAfter, false)),
+                    frame::CLOSE => {
+                        saw_close = true;
+                        Ok((DrainAction::StopAfter, true))
+                    }
+                    _ => Ok((DrainAction::Continue, true)),
                 }
-                frame::BATCH_END => Ok(false),
-                frame::CLOSE => {
-                    saw_close = true;
-                    Ok(false)
-                }
-                _ => Ok(true),
-            }
-        });
+            });
 
         if let Err(e) = drained {
             fatal = Some(e);
@@ -1081,10 +1367,11 @@ fn worker_loop(chain: Arc<Chain>, mut writer: PageWriter, opts: ChannelOptions, 
         }
 
         // Feed the read path only after the durability step, once record
-        // bytes are in the file: refresh the mapping first so an index entry
-        // can never exist without its bytes being readable, then index.
+        // bytes are in the file: refresh the mapping (bounded to written pages
+        // so preallocated slack stays unexposed), then insert into the index.
         if !handled.is_empty() {
-            if let Err(e) = read.mmap.refresh() {
+            let valid_bytes = (writer.flushed_pages() + 1) * PAGE_SIZE_U64;
+            if let Err(e) = read.mmap.refresh_to(valid_bytes) {
                 fatal = Some(e);
                 break 'pipeline;
             }
@@ -1102,16 +1389,21 @@ fn worker_loop(chain: Arc<Chain>, mut writer: PageWriter, opts: ChannelOptions, 
             }
         }
 
+        // Publish `committed_lsn` strictly AFTER durability, mmap refresh, and
+        // index insertion all succeeded.
         chain
             .committed_lsn
+            .0
             .store(writer.last_assigned_lsn(), Ordering::Release);
         if opts.durability == Durability::PerBatch || sync_requested {
             chain
                 .durable_lsn
+                .0
                 .store(writer.durable_lsn(), Ordering::Release);
         }
         chain
             .pages_flushed
+            .0
             .store(writer.flushed_pages(), Ordering::Release);
 
         for h in handled.drain(..) {
@@ -1122,7 +1414,7 @@ fn worker_loop(chain: Arc<Chain>, mut writer: PageWriter, opts: ChannelOptions, 
 
         if let Some(ticket) = sync_ticket.take() {
             let durable = writer.durable_lsn();
-            chain.durable_lsn.store(durable, Ordering::Release);
+            chain.durable_lsn.0.store(durable, Ordering::Release);
             chain.ack(ticket, Ok(durable));
         }
 
@@ -1141,13 +1433,13 @@ fn worker_loop(chain: Arc<Chain>, mut writer: PageWriter, opts: ChannelOptions, 
                 }
             }
             let deadline = std::time::Instant::now() + opts.idle_flush;
-            let mut guard = chain.wake_lock.lock();
+            let mut wake_guard = chain.wake_lock.lock();
             while chain.ring.is_empty() {
                 let now = std::time::Instant::now();
                 if now >= deadline {
                     break;
                 }
-                let _ = chain.wake_cv.wait_for(&mut guard, deadline - now);
+                let _ = chain.wake_cv.wait_for(&mut wake_guard, deadline - now);
             }
         }
     }
@@ -1155,43 +1447,41 @@ fn worker_loop(chain: Arc<Chain>, mut writer: PageWriter, opts: ChannelOptions, 
     // ---- finalisation --------------------------------------------------------
     match fatal {
         Some(e) => {
-            // Best-effort flush of already-packed pages; only publish the
-            // LSN that actually reached the file (never un-flushed state).
-            let _ = writer.flush();
-            chain
-                .committed_lsn
-                .store(writer.written_lsn(), Ordering::Release);
+            // Do NOT advance `committed_lsn` past what was refreshed and
+            // indexed; leave it at the last consistent published LSN.
             chain.store_failure(e);
         }
         None => {
             // Graceful close: pages + fsync, unless the caller explicitly
             // abandoned durability.
+            let mut close_failed = false;
             if !chain.abandoning.load(Ordering::Acquire) {
                 if let Err(e) = writer.sync() {
-                    chain
-                        .committed_lsn
-                        .store(writer.last_assigned_lsn(), Ordering::Release);
                     chain.store_failure(e);
+                    close_failed = true;
                 }
             }
-            chain
-                .committed_lsn
-                .store(writer.last_assigned_lsn(), Ordering::Release);
-            if !chain.abandoning.load(Ordering::Acquire) {
+            if !close_failed {
                 chain
-                    .durable_lsn
-                    .store(writer.durable_lsn(), Ordering::Release);
+                    .committed_lsn
+                    .0
+                    .store(writer.last_assigned_lsn(), Ordering::Release);
+                if !chain.abandoning.load(Ordering::Acquire) {
+                    chain
+                        .durable_lsn
+                        .0
+                        .store(writer.durable_lsn(), Ordering::Release);
+                }
+                chain
+                    .pages_flushed
+                    .0
+                    .store(writer.flushed_pages(), Ordering::Release);
             }
-            chain
-                .pages_flushed
-                .store(writer.flushed_pages(), Ordering::Release);
         }
     }
 
-    chain.worker_done.store(true, Ordering::Release);
-    chain.ack_cv.notify_all();
-    chain.wake_cv.notify_all();
-    chain.space_cv.notify_all();
+    guard.finished_cleanly = true;
+    drop(guard);
 }
 
 // ---------------------------------------------------------------------------
@@ -1382,5 +1672,96 @@ mod tests {
             chain.wait_ack(ticket),
             Err(ChronoError::RecordTooLarge { size: 2, max: 3 })
         ));
+    }
+
+    #[test]
+    fn atomic_batch_is_never_split_by_prior_solo_record() {
+        let ring = SpscRing::with_capacity_pow2(1024);
+        assert!(ring.write_frame(frame::RECORD, &1u32.to_le_bytes()));
+        assert!(ring.write_frame(frame::BATCH_BEGIN, &4u64.to_le_bytes()));
+        for i in 2u32..=5 {
+            assert!(ring.write_frame(frame::RECORD, &i.to_le_bytes()));
+        }
+        assert!(ring.write_frame(frame::BATCH_END, &[]));
+
+        let drain_once = || {
+            let mut seen = Vec::new();
+            ring.drain_with(4, &mut |kind, body, already| match kind {
+                frame::BATCH_BEGIN if already > 0 => Ok((DrainAction::Defer, false)),
+                frame::BATCH_BEGIN => Ok((DrainAction::Continue, false)),
+                frame::BATCH_END => Ok((DrainAction::StopAfter, false)),
+                frame::RECORD => {
+                    seen.push(u32::from_le_bytes(body.try_into().unwrap()));
+                    Ok((DrainAction::Continue, true))
+                }
+                _ => Ok((DrainAction::Continue, true)),
+            })
+            .unwrap();
+            seen
+        };
+
+        assert_eq!(drain_once(), vec![1]);
+        assert_eq!(drain_once(), vec![2, 3, 4, 5]);
+        assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn worker_guard_wakes_waiters_on_panic() {
+        let chain = Arc::new(Chain::new(&ChannelOptions::default()));
+        let ticket = chain.take_ticket().unwrap();
+        let waiter_chain = Arc::clone(&chain);
+        let waiter = std::thread::spawn(move || waiter_chain.wait_ack(ticket));
+
+        let panic_chain = Arc::clone(&chain);
+        let worker = std::thread::spawn(move || {
+            let _guard = WorkerGuard {
+                chain: panic_chain,
+                finished_cleanly: false,
+            };
+            panic!("simulated writer panic");
+        });
+        assert!(worker.join().is_err());
+
+        let err = waiter.join().unwrap().unwrap_err();
+        assert!(
+            matches!(err, ChronoError::WriterFailed(ref msg) if msg.contains("panicked")),
+            "expected WriterFailed panic error, got {err:?}"
+        );
+        assert!(chain.worker_done());
+    }
+
+    #[test]
+    fn zero_timestamp_accepted_once_on_empty_chain() {
+        let chain = Chain::new(&ChannelOptions::default());
+        assert_eq!(chain.validate_time_exact(0).unwrap(), 0);
+        chain.commit_time(0);
+        assert!(matches!(
+            chain.validate_time_exact(0),
+            Err(ChronoError::NonMonotonicTimestamp {
+                previous: 0,
+                current: 0
+            })
+        ));
+        assert_eq!(chain.validate_time_exact(1).unwrap(), 1);
+    }
+
+    #[test]
+    fn midpoint_prepare_contiguous_emits_pad_for_full_cap_frame() {
+        let ring = SpscRing::with_capacity_pow2(128);
+        assert_eq!(ring.capacity(), 128);
+        // Write and drain a 64-byte frame (56B body + 8B header) so head == tail == 64 (midpoint).
+        assert!(ring.write_frame(frame::RECORD, &[0x11u8; 56]));
+        assert_eq!(gather(&ring).len(), 1);
+        assert!(ring.is_empty());
+
+        // Frame of full 128 bytes cannot fit contiguously at midpoint; emits PAD.
+        assert_eq!(ring.prepare_contiguous(128), ContigStatus::EmittedPad);
+        // Consumer skips PAD and advances head to index 0 (wrapped).
+        assert!(gather(&ring).is_empty());
+        assert_eq!(ring.prepare_contiguous(128), ContigStatus::Ready);
+        assert!(ring.write_frame(frame::RECORD, &[0x22u8; 120]));
+        let drained = gather(&ring);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].1, vec![0x22u8; 120]);
     }
 }

@@ -15,68 +15,88 @@
 
 use std::collections::VecDeque;
 use std::env;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 use chronodb::engine::{Engine, EngineOptions, OpenOptions};
-use chronodb::error::Result;
+use chronodb::error::{ChronoError, Result};
 use chronodb::storage::file::DbFile;
 use chronodb::storage::scanner::RecordView;
 
 const DEFAULT_TAIL: usize = 10;
 
+fn is_broken_pipe(err: &ChronoError) -> bool {
+    matches!(err, ChronoError::Io(io_err) if io_err.kind() == io::ErrorKind::BrokenPipe)
+}
+
+fn finish_result(res: Result<()>) -> ExitCode {
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "chronoctl: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("--help" | "-h") => {
+            let _ = writeln!(io::stdout(), "{}", usage_text());
+            ExitCode::SUCCESS
+        }
         Some("inspect") => cmd_inspect(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
         Some("recover") => cmd_recover(&args[1..]),
         Some("tail") => cmd_tail(&args[1..]),
         Some("query") => cmd_query(&args[1..]),
         Some(other) => {
-            eprintln!("chronoctl: unknown subcommand `{other}`");
+            let _ = writeln!(io::stderr(), "chronoctl: unknown subcommand `{other}`");
             usage()
         }
         None => usage(),
     }
 }
 
+fn usage_text() -> &'static str {
+    "usage:\n  \
+     chronoctl inspect <file>\n  \
+     chronoctl verify  <file> [--repair]\n  \
+     chronoctl recover <file>\n  \
+     chronoctl tail    <file> [count]\n  \
+     chronoctl query   <file> --id <uuid|0xhex|dec> [--as-of <rfc3339|unix-ns>]"
+}
+
 fn usage() -> ExitCode {
-    eprintln!(
-        "usage:\n  \
-         chronoctl inspect <file>\n  \
-         chronoctl verify  <file> [--repair]\n  \
-         chronoctl recover <file>\n  \
-         chronoctl tail    <file> [count]\n  \
-         chronoctl query   <file> --id <uuid|hex|dec> [--as-of <rfc3339|unix-ns>]"
-    );
+    let _ = writeln!(io::stderr(), "{}", usage_text());
     ExitCode::from(2)
 }
 
 fn cmd_inspect(args: &[String]) -> ExitCode {
-    let Some(path) = args.first() else {
-        return usage();
-    };
-    match inspect(Path::new(path)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("chronoctl: {e}");
-            ExitCode::FAILURE
+    if args.len() != 1 || args[0].starts_with('-') {
+        if let Some(flag) = args.iter().find(|a| a.starts_with('-')) {
+            let _ = writeln!(io::stderr(), "chronoctl: unknown flag `{flag}`");
         }
+        return usage();
     }
+    finish_result(inspect(Path::new(&args[0])))
 }
 
 fn inspect(path: &Path) -> Result<()> {
     let (db, sb) = DbFile::open_read_only(path)?;
-    println!("file            : {}", db.path().display());
-    println!("bytes           : {}", db.len()?);
-    println!("alloc mode      : {:?}", db.alloc_mode());
-    println!("cluster id      : {:#034x}", sb.cluster_id());
-    println!("format version  : {}", sb.version());
-    println!("page size       : {}", sb.page_size());
-    println!("created at (ns) : {}", sb.created_at_ns());
-    println!("superblock flags: {:#010x}", sb.flags());
-    println!("strict O_DIRECT : {}", sb.strict_direct_io());
+    let mut out = io::stdout().lock();
+    writeln!(out, "file            : {}", db.path().display())?;
+    writeln!(out, "bytes           : {}", db.len()?)?;
+    writeln!(out, "alloc mode      : {:?}", db.alloc_mode())?;
+    writeln!(out, "cluster id      : {:#034x}", sb.cluster_id())?;
+    writeln!(out, "format version  : {}", sb.version())?;
+    writeln!(out, "page size       : {}", sb.page_size())?;
+    writeln!(out, "created at (ns) : {}", sb.created_at_ns())?;
+    writeln!(out, "superblock flags: {:#010x}", sb.flags())?;
+    writeln!(out, "strict O_DIRECT : {}", sb.strict_direct_io())?;
 
     let mut records = 0u64;
     let mut tombstones = 0u64;
@@ -92,20 +112,22 @@ fn inspect(path: &Path) -> Result<()> {
         Ok(())
     })?;
 
-    println!("data pages      : {}", report.pages.len() as u64);
-    println!("free tail pages : {}", report.free_tail_pages);
-    println!("records         : {records} ({tombstones} tombstones)");
+    writeln!(out, "data pages      : {}", report.pages.len() as u64)?;
+    writeln!(out, "free tail pages : {}", report.free_tail_pages)?;
+    writeln!(out, "records         : {records} ({tombstones} tombstones)")?;
     match report.min_lsn {
-        Some(min) => println!(
+        Some(min) => writeln!(
+            out,
             "lsn range       : {min}..={}",
             report.max_lsn.unwrap_or(min)
-        ),
-        None => println!("lsn range       : (empty)"),
+        )?,
+        None => writeln!(out, "lsn range       : (empty)")?,
     }
     if records > 0 {
-        println!("timestamp range : {min_ts}..={max_ts}");
+        writeln!(out, "timestamp range : {min_ts}..={max_ts}")?;
     }
-    println!("status          : ok");
+    writeln!(out, "status          : ok")?;
+    out.flush()?;
     Ok(())
 }
 
@@ -115,6 +137,10 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     for a in args {
         match a.as_str() {
             "--repair" => repair = true,
+            other if other.starts_with('-') => {
+                let _ = writeln!(io::stderr(), "chronoctl: unknown flag `{other}`");
+                return usage();
+            }
             _ => {
                 if path.is_some() {
                     return usage();
@@ -126,13 +152,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     let Some(path) = path else {
         return usage();
     };
-    match verify(Path::new(path), repair) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("chronoctl: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    finish_result(verify(Path::new(path), repair))
 }
 
 fn verify(path: &Path, repair: bool) -> Result<()> {
@@ -146,74 +166,90 @@ fn verify(path: &Path, repair: bool) -> Result<()> {
         records += 1;
         Ok(())
     })?;
+    let mut out = io::stdout().lock();
     match report.truncated_bytes {
         Some(bytes) => {
-            println!(
+            writeln!(
+                out,
                 "{}: repaired — truncated {bytes} bytes of torn tail; {records} records in \
                  {} pages",
                 db.path().display(),
                 report.pages.len()
-            );
+            )?;
         }
         None => {
-            println!(
+            writeln!(
+                out,
                 "{}: ok — {records} records, {} data pages, {} free tail pages",
                 db.path().display(),
                 report.pages.len(),
                 report.free_tail_pages
-            );
+            )?;
         }
     }
+    out.flush()?;
     Ok(())
 }
 
 fn cmd_recover(args: &[String]) -> ExitCode {
-    let Some(path) = args.first() else {
-        return usage();
-    };
-    match recover(Path::new(path)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("chronoctl: {e}");
-            ExitCode::FAILURE
+    if args.len() != 1 || args[0].starts_with('-') {
+        if let Some(flag) = args.iter().find(|a| a.starts_with('-')) {
+            let _ = writeln!(io::stderr(), "chronoctl: unknown flag `{flag}`");
         }
+        return usage();
     }
+    finish_result(recover(Path::new(&args[0])))
 }
 
 /// The boot path of SPEC §5.2: validate, truncate a torn tail, rebuild the
-/// sparse index and resume the engine, then close it again.
+/// index and resume the engine, then close it again. Honors
+/// `SB_FLAG_STRICT_DIRECT_IO` recorded in the superblock.
 fn recover(path: &Path) -> Result<()> {
     let (engine, report) =
         Engine::open_with(path, EngineOptions::default(), OpenOptions { repair: true })?;
+    let mut out = io::stdout().lock();
     match report.truncated_bytes {
-        0 => println!("RECOVER: clean file — no truncation needed"),
-        n => println!("RECOVER: Truncated {n} corrupt uncommitted bytes at file tail"),
+        0 => writeln!(out, "RECOVER: clean file — no truncation needed")?,
+        n => writeln!(
+            out,
+            "RECOVER: Truncated {n} corrupt uncommitted bytes at file tail"
+        )?,
     }
-    println!("file            : {}", path.display());
-    println!("records         : {}", report.record_count);
-    println!("data pages      : {}", report.data_pages);
-    println!("free tail pages : {}", report.free_tail_pages);
-    println!(
+    writeln!(out, "file            : {}", path.display())?;
+    writeln!(out, "records         : {}", report.record_count)?;
+    writeln!(out, "data pages      : {}", report.data_pages)?;
+    writeln!(out, "free tail pages : {}", report.free_tail_pages)?;
+    writeln!(
+        out,
         "resume lsn      : {}",
         if report.last_lsn == 0 {
             "(empty)".to_string()
         } else {
-            (report.last_lsn + 1).to_string()
+            report
+                .last_lsn
+                .checked_add(1)
+                .map_or("(u64::MAX — saturated)".to_string(), |l| l.to_string())
         }
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "resume ts (ns)  : {}",
-        if report.last_ts == 0 {
+        if report.last_lsn == 0 {
             "(empty)".to_string()
         } else {
-            (report.last_ts + 1).to_string()
+            report
+                .last_ts
+                .checked_add(1)
+                .map_or("(u64::MAX — saturated)".to_string(), |t| t.to_string())
         }
-    );
+    )?;
     let stats = engine.close(true)?;
-    println!(
+    writeln!(
+        out,
         "closed          : committed_lsn={} durable_lsn={} pages={}",
         stats.committed_lsn, stats.durable_lsn, stats.pages_flushed
-    );
+    )?;
+    out.flush()?;
     Ok(())
 }
 
@@ -226,31 +262,28 @@ struct TailRow {
 }
 
 fn cmd_tail(args: &[String]) -> ExitCode {
-    let Some(path) = args.first() else {
+    if args.is_empty() || args.len() > 2 || args[0].starts_with('-') {
+        if let Some(flag) = args.iter().find(|a| a.starts_with('-')) {
+            let _ = writeln!(io::stderr(), "chronoctl: unknown flag `{flag}`");
+        }
         return usage();
-    };
+    }
     let count = match args.get(1) {
         Some(s) => match s.parse::<usize>() {
             Ok(n) if n > 0 => n,
             _ => {
-                eprintln!("chronoctl: `{}` is not a positive count", s);
+                let _ = writeln!(io::stderr(), "chronoctl: `{s}` is not a positive count");
                 return usage();
             }
         },
         None => DEFAULT_TAIL,
     };
-    match tail(Path::new(path), count) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("chronoctl: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    finish_result(tail(Path::new(&args[0]), count))
 }
 
 fn tail(path: &Path, count: usize) -> Result<()> {
     let db = DbFile::open_read_only(path)?.0;
-    let mut ring: VecDeque<TailRow> = VecDeque::with_capacity(count + 1);
+    let mut ring: VecDeque<TailRow> = VecDeque::with_capacity(count.saturating_add(1));
     chronodb::storage::scanner::for_each_record(&db, false, |rec: RecordView<'_>| {
         if ring.len() == count {
             ring.pop_front();
@@ -264,17 +297,21 @@ fn tail(path: &Path, count: usize) -> Result<()> {
         });
         Ok(())
     })?;
-    println!(
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
         "{:>10}  {:>34}  {:>20}  {:>8}  flags",
         "lsn", "entity_id", "timestamp_ns", "payload"
-    );
+    )?;
     for row in ring {
         let flags = if row.tombstone { "tombstone" } else { "" };
-        println!(
+        writeln!(
+            out,
             "{:>10}  {:#034x}  {:>20}  {:>8}  {}",
             row.lsn, row.entity_id, row.timestamp_ns, row.payload_len, flags
-        );
+        )?;
     }
+    out.flush()?;
     Ok(())
 }
 
@@ -331,8 +368,8 @@ fn cmd_query(args: &[String]) -> ExitCode {
                     }
                 }
             }
-            other if other.starts_with("--") => {
-                eprintln!("chronoctl: unknown flag `{other}`");
+            other if other.starts_with('-') => {
+                let _ = writeln!(io::stderr(), "chronoctl: unknown flag `{other}`");
                 return usage();
             }
             _ => {
@@ -351,13 +388,7 @@ fn cmd_query(args: &[String]) -> ExitCode {
         entity_id,
         as_of_ns: as_of,
     };
-    match query(&args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("chronoctl: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    finish_result(query(&args))
 }
 
 fn query(args: &QueryArgs) -> Result<()> {
@@ -389,60 +420,92 @@ fn query(args: &QueryArgs) -> Result<()> {
         Ok(())
     })?;
 
-    println!("entity        : {:#034x}", args.entity_id);
+    let mut out = io::stdout().lock();
+    writeln!(out, "entity        : {:#034x}", args.entity_id)?;
     match args.as_of_ns {
-        Some(limit) => println!("as-of (ns)    : {limit}"),
-        None => println!("as-of (ns)    : latest"),
+        Some(limit) => writeln!(out, "as-of (ns)    : {limit}")?,
+        None => writeln!(out, "as-of (ns)    : latest")?,
     }
     match best {
         None => {
-            println!("state         : no record at or before the query time");
-            Ok(())
+            writeln!(out, "state         : no record at or before the query time")?;
         }
         Some(hit) if hit.tombstone => {
-            println!("state         : deleted (tombstone)");
-            println!("lsn           : {}", hit.lsn);
-            println!("timestamp (ns): {}", hit.timestamp_ns);
-            println!("versions seen : {considered}");
-            Ok(())
+            writeln!(out, "state         : deleted (tombstone)")?;
+            writeln!(out, "lsn           : {}", hit.lsn)?;
+            writeln!(out, "timestamp (ns): {}", hit.timestamp_ns)?;
+            writeln!(out, "versions seen : {considered}")?;
         }
         Some(hit) => {
-            println!("state         : present");
-            println!("lsn           : {}", hit.lsn);
-            println!("timestamp (ns): {}", hit.timestamp_ns);
-            println!("payload (bytes): {}", hit.payload.len());
-            println!("versions seen : {considered}");
-            println!("payload       : {}", payload_preview(&hit.payload));
-            Ok(())
+            writeln!(out, "state         : present")?;
+            writeln!(out, "lsn           : {}", hit.lsn)?;
+            writeln!(out, "timestamp (ns): {}", hit.timestamp_ns)?;
+            writeln!(out, "payload (bytes): {}", hit.payload.len())?;
+            writeln!(out, "versions seen : {considered}")?;
+            writeln!(out, "payload       : {}", payload_preview(&hit.payload))?;
         }
     }
+    out.flush()?;
+    Ok(())
 }
 
-/// UUID / hex / decimal entity id.
+/// UUID / `0x`-prefixed hex / decimal entity id.
 fn parse_entity_id(input: &str) -> Option<u128> {
     let trimmed = input.trim();
     if let Some(hex) = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
     {
+        if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
         return u128::from_str_radix(hex, 16).ok();
     }
-    let digits: String = trimmed.chars().filter(|c| *c != '-').collect();
     if trimmed.contains('-') {
-        // UUID form: 32 hex digits once the dashes are gone.
-        if digits.len() != 32 {
+        // Strict canonical UUID form: 8-4-4-4-12 hex digits.
+        let parts: Vec<&str> = trimmed.split('-').collect();
+        if parts.len() != 5
+            || parts[0].len() != 8
+            || parts[1].len() != 4
+            || parts[2].len() != 4
+            || parts[3].len() != 4
+            || parts[4].len() != 12
+        {
+            return None;
+        }
+        let digits: String = parts.concat();
+        if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
         return u128::from_str_radix(&digits, 16).ok();
     }
-    if digits.chars().all(|c| c.is_ascii_digit()) && !digits.is_empty() {
-        return digits.parse().ok();
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return trimmed.parse().ok();
     }
-    u128::from_str_radix(&digits, 16).ok()
+    None
 }
 
-/// `unix nanoseconds` (all digits) or an RFC 3339 timestamp with an
-/// optional fractional second and `Z` / `±HH:MM` offset.
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// `unix nanoseconds` (all digits) or a strict RFC 3339 timestamp with an
+/// optional fractional second and mandatory `Z` / `±HH:MM` offset.
 fn parse_timestamp_ns(input: &str) -> Option<u64> {
     let trimmed = input.trim();
     if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
@@ -451,46 +514,83 @@ fn parse_timestamp_ns(input: &str) -> Option<u64> {
 
     let (date, rest) = trimmed.split_once(['T', 't'])?;
     let mut ymd = date.split('-');
-    let year: i64 = ymd.next()?.parse().ok()?;
-    let month: u32 = ymd.next()?.parse().ok()?;
-    let day: u32 = ymd.next()?.parse().ok()?;
-    if ymd.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let year_str = ymd.next()?;
+    let month_str = ymd.next()?;
+    let day_str = ymd.next()?;
+    if ymd.next().is_some()
+        || year_str.len() != 4
+        || month_str.len() != 2
+        || day_str.len() != 2
+        || !year_str.chars().all(|c| c.is_ascii_digit())
+        || !month_str.chars().all(|c| c.is_ascii_digit())
+        || !day_str.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i64 = year_str.parse().ok()?;
+    let month: u32 = month_str.parse().ok()?;
+    let day: u32 = day_str.parse().ok()?;
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
         return None;
     }
 
     let (time, offset_secs): (&str, i64) =
         if let Some(body) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
             (body, 0)
-        } else if let Some(pos) = rest.rfind(['+', '-']) {
+        } else {
+            let pos = rest.rfind(['+', '-'])?;
             let (time, offset) = rest.split_at(pos);
             let sign: i64 = if offset.starts_with('+') { 1 } else { -1 };
-            let mut hm = offset[1..].split(':');
-            let hours: i64 = hm.next()?.parse().ok()?;
-            let minutes: i64 = hm.next().unwrap_or("0").parse().ok()?;
-            (time, sign * (hours * 3600 + minutes * 60))
-        } else {
-            (rest, 0)
+            let tz = &offset[1..];
+            let (hh_str, mm_str) = tz.split_once(':')?;
+            if hh_str.len() != 2
+                || mm_str.len() != 2
+                || !hh_str.chars().all(|c| c.is_ascii_digit())
+                || !mm_str.chars().all(|c| c.is_ascii_digit())
+            {
+                return None;
+            }
+            let hours: i64 = hh_str.parse().ok()?;
+            let minutes: i64 = mm_str.parse().ok()?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let mag = hours
+                .checked_mul(3_600)?
+                .checked_add(minutes.checked_mul(60)?)?;
+            (time, sign.checked_mul(mag)?)
         };
 
     let mut hms = time.split(':');
-    let hours: u64 = hms.next()?.parse().ok()?;
-    let minutes: u64 = hms.next()?.parse().ok()?;
-    let (seconds_str, fraction) = match hms.next() {
-        Some(s) => s
-            .split_once('.')
-            .map_or((s, ""), |(whole, frac)| (whole, frac)),
-        None => ("0", ""),
-    };
+    let hh_str = hms.next()?;
+    let mm_str = hms.next()?;
+    let sec_part = hms.next()?;
+    if hms.next().is_some()
+        || hh_str.len() != 2
+        || mm_str.len() != 2
+        || !hh_str.chars().all(|c| c.is_ascii_digit())
+        || !mm_str.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let (seconds_str, fraction) = sec_part
+        .split_once('.')
+        .map_or((sec_part, None), |(whole, frac)| (whole, Some(frac)));
+    if seconds_str.len() != 2 || !seconds_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let hours: u64 = hh_str.parse().ok()?;
+    let minutes: u64 = mm_str.parse().ok()?;
     let seconds: u64 = seconds_str.parse().ok()?;
-    if hms.next().is_some() || hours > 23 || minutes > 59 || seconds > 59 {
+    if hours > 23 || minutes > 59 || seconds > 59 {
         return None;
     }
     let mut fraction_ns: u64 = 0;
-    if !fraction.is_empty() {
-        if !fraction.chars().all(|c| c.is_ascii_digit()) {
+    if let Some(frac) = fraction {
+        if frac.is_empty() || !frac.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        let mut padded = fraction[..fraction.len().min(9)].to_string();
+        let mut padded = frac[..frac.len().min(9)].to_string();
         while padded.len() < 9 {
             padded.push('0');
         }
@@ -498,12 +598,18 @@ fn parse_timestamp_ns(input: &str) -> Option<u64> {
     }
 
     let days = days_from_civil(year, month, day);
-    let secs =
-        days * 86_400 + hours as i64 * 3_600 + minutes as i64 * 60 + seconds as i64 - offset_secs;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add((hours as i64).checked_mul(3_600)?)?
+        .checked_add((minutes as i64).checked_mul(60)?)?
+        .checked_add(seconds as i64)?
+        .checked_sub(offset_secs)?;
     if secs < 0 {
         return None;
     }
-    Some(secs as u64 * 1_000_000_000 + fraction_ns)
+    (secs as u64)
+        .checked_mul(1_000_000_000)?
+        .checked_add(fraction_ns)
 }
 
 /// Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm).
@@ -561,7 +667,10 @@ mod tests {
             Some(expected)
         );
         assert_eq!(parse_entity_id("42"), Some(42));
-        assert_eq!(parse_entity_id("deadbeef"), Some(0xdead_beef));
+        assert_eq!(parse_entity_id("0xdeadbeef"), Some(0xdead_beef));
+        assert_eq!(parse_entity_id("deadbeef"), None);
+        assert_eq!(parse_entity_id("42a"), None);
+        assert_eq!(parse_entity_id("0x"), None);
         assert_eq!(parse_entity_id("not-an-id"), None);
     }
 
@@ -590,6 +699,19 @@ mod tests {
             parse_timestamp_ns("2026-10-18T08:30:00-01:30"),
             Some(1_792_317_600_000_000_000)
         );
+        // Leap day rules.
+        assert!(parse_timestamp_ns("2024-02-29T00:00:00Z").is_some());
+        assert!(parse_timestamp_ns("2000-02-29T00:00:00Z").is_some());
+        assert_eq!(parse_timestamp_ns("2026-02-29T00:00:00Z"), None);
+        assert_eq!(parse_timestamp_ns("2026-02-31T00:00:00Z"), None);
+        assert_eq!(parse_timestamp_ns("2026-04-31T00:00:00Z"), None);
+        // Overflow past u64::MAX ns (year ~2554) is rejected instead of panicking/wrapping.
+        assert_eq!(parse_timestamp_ns("3000-01-01T00:00:00Z"), None);
+        // Missing or malformed timezones are rejected.
+        assert_eq!(parse_timestamp_ns("2026-10-18T10:00:00"), None);
+        assert_eq!(parse_timestamp_ns("2026-10-18T10:00:00+02:99"), None);
+        assert_eq!(parse_timestamp_ns("2026-10-18T10:00:00+02:00:99"), None);
+        assert_eq!(parse_timestamp_ns("2026-10-18T10:00:00+25:00"), None);
         // Malformed inputs are rejected.
         assert_eq!(parse_timestamp_ns("2026-13-18T10:00:00Z"), None);
         assert_eq!(parse_timestamp_ns("2026-10-18T25:00:00Z"), None);

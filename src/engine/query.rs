@@ -238,11 +238,15 @@ impl Engine {
         let entries: Vec<SparseIndexEntry> =
             self.index.lookup(entity_id, |entries| match entries {
                 None => Vec::new(),
-                Some(es) => es
-                    .iter()
-                    .filter(|e| e.lsn <= committed && (from_ns..=to_ns).contains(&e.timestamp_ns))
-                    .copied()
-                    .collect(),
+                Some(es) => {
+                    if from_ns > to_ns {
+                        return Vec::new();
+                    }
+                    let visible = &es[..es.partition_point(|e| e.lsn <= committed)];
+                    let lo = visible.partition_point(|e| e.timestamp_ns < from_ns);
+                    let hi = visible.partition_point(|e| e.timestamp_ns <= to_ns);
+                    visible[lo..hi].to_vec()
+                }
             });
         Ok(HistoryIter {
             engine: self,

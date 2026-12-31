@@ -107,6 +107,7 @@ pub struct Engine {
 impl Engine {
     /// Creates a new database file and starts the writer thread.
     pub fn create(path: &Path, opts: EngineOptions) -> Result<Self> {
+        ring::validate_channel_options(&opts.channel)?;
         let create = CreateOptions {
             preallocate_pages: opts.preallocate_pages,
             strict_direct_io: opts.strict_direct_io,
@@ -114,7 +115,14 @@ impl Engine {
         let (db, _sb) = DbFile::create(path, &create)?;
         let writer = PageWriter::create_for(db, opts.channel.writer)?;
         let chain = Arc::new(Chain::new(&opts.channel));
-        Self::start(path, chain, writer, opts, Arc::new(EntityIndex::new()))
+        Self::start(
+            path,
+            chain,
+            writer,
+            opts,
+            Arc::new(EntityIndex::new()),
+            crate::storage::page::PAGE_SIZE_U64,
+        )
     }
 
     /// Reopens an existing database strictly (`repair: false`, the
@@ -127,22 +135,25 @@ impl Engine {
 
     /// Reopens an existing database: validates every page (CRC, epochs,
     /// LSN/timestamp continuity), cuts a torn or corrupt tail when
-    /// `open_opts.repair` is set (SPEC §5.2), rebuilds the sparse index from
+    /// `open_opts.repair` is set (SPEC §5.2), rebuilds the index from
     /// the surviving records and resumes LSN/timestamp assignment where the
     /// file left off. With `repair = false` the first corruption is an
-    /// error and the file is left untouched.
+    /// error and the file is left untouched. Enforces `O_DIRECT` when either
+    /// `opts.strict_direct_io` or the superblock flag requests it.
     pub fn open_with(
         path: &Path,
         opts: EngineOptions,
         open_opts: OpenOptions,
     ) -> Result<(Self, OpenReport)> {
-        let (db, _sb) = if opts.strict_direct_io {
+        ring::validate_channel_options(&opts.channel)?;
+        let (db, sb) = if opts.strict_direct_io {
             DbFile::open_direct(path)?
         } else {
             DbFile::open(path)?
         };
+        debug_assert!(!sb.strict_direct_io() || db.is_direct_io());
 
-        // Recovery scan: validate + rebuild the sparse index in one pass.
+        // Recovery scan: validate + rebuild the index in one pass.
         // Records arrive in LSN order, so each entity's entries are inserted
         // in ascending timestamp order (the index's ordering contract).
         // Timestamps are globally monotonic, so the last one seen is the max.
@@ -166,6 +177,7 @@ impl Engine {
 
         let last_lsn = report.max_lsn.unwrap_or(0);
         let last_page = report.pages.last().copied();
+        let valid_bytes = (report.pages.len() as u64 + 1) * crate::storage::page::PAGE_SIZE_U64;
         let writer = PageWriter::resume_for(
             db,
             opts.channel.writer,
@@ -185,7 +197,7 @@ impl Engine {
             },
         ));
 
-        let engine = Self::start(path, chain, writer, opts, index)?;
+        let engine = Self::start(path, chain, writer, opts, index, valid_bytes)?;
         let open_report = OpenReport {
             clean: report.truncated_bytes.is_none(),
             truncated_bytes: report.truncated_bytes.unwrap_or(0),
@@ -198,22 +210,25 @@ impl Engine {
         Ok((engine, open_report))
     }
 
-    /// Wires the mmap view, sparse index and writer thread around `writer`.
+    /// Wires the mmap view, index and writer thread around `writer`.
     fn start(
         path: &Path,
         chain: Arc<Chain>,
         writer: PageWriter,
         opts: EngineOptions,
         index: Arc<EntityIndex>,
+        valid_bytes: u64,
     ) -> Result<Self> {
-        // Read path: an mmap view plus a sparse index, both fed by the
+        // Read path: an mmap view plus an in-memory index, both fed by the
         // worker. The mapping tail overlap must cover the largest possible
         // *file extent* of a record (page headers included) so records
         // never straddle mapping regions (index::mmap).
+        // `writer` already holds `LOCK_EX` for the engine's entire lifetime,
+        // so the internal mmap handle opens unlocked to avoid self-conflict.
         let max_record_payload = opts.channel.writer.max_record_payload;
         let overlap = crate::storage::writer::max_record_extent(max_record_payload);
-        let mmap = Arc::new(MmapManager::open(path, overlap)?);
-        mmap.refresh()?; // superblock / recovered pages are readable now
+        let mmap = Arc::new(MmapManager::open_unlocked(path, overlap)?);
+        mmap.refresh_to(valid_bytes)?; // expose only the written/validated prefix
         let read = ring::ReadSide {
             index: Arc::clone(&index),
             mmap: Arc::clone(&mmap),
@@ -261,10 +276,11 @@ impl Engine {
         )
     }
 
-    /// Submits `(entity_id, payload)` pairs as batches. Each chunk of at most
-    /// `ChannelOptions::max_batch_records` records is handled atomically by
-    /// the worker and acknowledged together; the returned LSNs line up with
-    /// the input order. An empty batch is a no-op returning no LSNs.
+    /// Submits `(entity_id, payload)` pairs as batches. Each chunk (bounded by
+    /// `ChannelOptions::max_batch_records`, ack slab size, and ring capacity)
+    /// is handled atomically by the worker and acknowledged together; the
+    /// returned LSNs line up with the input order. An empty batch is a no-op
+    /// returning no LSNs.
     pub fn append_batch(&self, batch: &[(u128, &[u8])]) -> Result<Vec<u64>> {
         self.chain.submit_batch(batch)
     }

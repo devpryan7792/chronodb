@@ -1,13 +1,12 @@
-//! Sharded adaptive radix tree mapping `u128` entity ids to sparse index
-//! entries (SPEC §3.2 "In-Memory Sparse Index").
+//! Sharded radix trie mapping `u128` entity ids to dense per-record index
+//! entries (kept under the type name [`SparseIndexEntry`] for API stability).
 //!
 //! Structure:
-//! * the top byte of the key selects one of 256 shards, each an
-//!   [`RwLock`]-protected root — readers of different id spaces never
-//!   contend, and readers of the same shard only contend with the rare
-//!   writer batch;
-//! * below the shard, an adaptive radix node fans out per key byte with
-//!   growing capacity stages (4 → 16 → 48 → 256, ART's Node4/16/48/256);
+//! * a SplitMix64 mix of the `u128` key selects one of 256 shards, each an
+//!   [`RwLock`]-protected root — sequential integers and UUIDv7 keys spread
+//!   uniformly across shards rather than colliding on shard 0/1;
+//! * below the shard, a radix node fans out per key byte (all 16 bytes,
+//!   levels `0..16`) with growing capacity stages (4 → 16 → 48 → 256);
 //! * a node reached after all 16 key bytes carries the entity's entry list.
 //!
 //! Entry lists are appended in LSN order and the engine's strictly
@@ -148,9 +147,15 @@ impl EntityIndex {
         }
     }
 
+    /// Mixes all 128 bits of `entity_id` (SplitMix64 finalizer) so sequential
+    /// integer IDs and UUIDv7 keys distribute uniformly across all 256 shards.
     #[inline]
     fn shard_of(entity_id: u128) -> usize {
-        (entity_id >> (8 * (KEY_BYTES - 1))) as usize
+        let mut x = (entity_id as u64) ^ ((entity_id >> 64) as u64).rotate_left(31);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        (x as usize) & (SHARDS - 1)
     }
 
     /// Appends `entry` to `entity_id`'s list. Entries must arrive in
@@ -160,7 +165,9 @@ impl EntityIndex {
         let shard = Self::shard_of(entity_id);
         let mut guard = self.shards[shard].write();
         let root = guard.get_or_insert_with(Node::new);
-        if root.insert(entity_id, 1, entry) {
+        // Traverse from level 0 because `shard_of` hashes the full 128-bit key
+        // rather than partitioning by top byte.
+        if root.insert(entity_id, 0, entry) {
             self.entities.fetch_add(1, Ordering::Relaxed);
         }
         self.entries.fetch_add(1, Ordering::Relaxed);
@@ -178,7 +185,7 @@ impl EntityIndex {
         let shard = Self::shard_of(entity_id);
         let guard = self.shards[shard].read();
         match guard.as_ref() {
-            Some(root) => f(root.lookup(entity_id, 1)),
+            Some(root) => f(root.lookup(entity_id, 0)),
             None => f(None),
         }
     }
@@ -271,33 +278,64 @@ mod tests {
     }
 
     /// One node accumulates all 256 possible byte labels; its capacity must
-    /// walk the ART stages 4 → 16 → 48 → 256.
+    /// walk the fanout stages 4 → 16 → 48 → 256.
     #[test]
     fn fanout_grows_through_stages() {
-        let idx = EntityIndex::new();
+        let mut root = Node::new();
         let base: u128 = 0x0100_0000_0000_0000_0000_0000_0000_0000;
         for last in 0..=255u64 {
-            idx.insert(base | last as u128, entry(last, last + 1, 0));
+            root.insert(base | last as u128, 0, entry(last, last + 1, 0));
         }
-        assert_eq!(idx.entity_count(), 256);
-        // Walk the single shard to find the deepest node's capacity and verify
-        // Vec reservations match the exact stage capacity (no over-reservation).
-        let (max_capacity, max_vec_cap) = {
-            let mut guard = idx.shards[EntityIndex::shard_of(base)].write();
-            let root = guard.as_mut().unwrap();
-            fn walk(node: &Node) -> (usize, usize) {
-                let mut best = (node.capacity, node.keys.capacity());
-                for kid in &node.kids {
-                    let sub = walk(kid);
-                    best.0 = best.0.max(sub.0);
-                    best.1 = best.1.max(sub.1);
-                }
-                best
+        fn walk(node: &Node) -> (usize, usize) {
+            let mut best = (node.capacity, node.keys.capacity());
+            for kid in &node.kids {
+                let sub = walk(kid);
+                best.0 = best.0.max(sub.0);
+                best.1 = best.1.max(sub.1);
             }
-            walk(root)
-        };
+            best
+        }
+        let (max_capacity, max_vec_cap) = walk(&root);
         assert_eq!(max_capacity, 256);
         assert_eq!(max_vec_cap, 256);
+    }
+
+    #[test]
+    fn sequential_and_uuidv7_ids_distribute_across_shards() {
+        use std::collections::HashSet;
+        let seq_shards: HashSet<usize> = (0u128..10_000).map(EntityIndex::shard_of).collect();
+        assert!(
+            seq_shards.len() > 240,
+            "sequential IDs should spread across shards, got {}",
+            seq_shards.len()
+        );
+        let uuid_base: u128 = 0x018f_2d8b_7b00_7c2a_0000_0000_0000_0000;
+        let uuid_shards: HashSet<usize> = (0u128..10_000)
+            .map(|i| EntityIndex::shard_of(uuid_base | i))
+            .collect();
+        assert!(
+            uuid_shards.len() > 240,
+            "UUIDv7 IDs should spread across shards, got {}",
+            uuid_shards.len()
+        );
+    }
+
+    #[test]
+    fn keys_differing_only_in_top_byte_never_collide() {
+        let idx = EntityIndex::new();
+        let suffix: u128 = 0x0011_2233_4455_6677_8899_AABB_CCDD_EEFF;
+        for top in 0u128..=255 {
+            let k = (top << 120) | suffix;
+            idx.insert(k, entry(top as u64, top as u64 + 1, top as u64 * 4096));
+        }
+        assert_eq!(idx.entity_count(), 256);
+        for top in 0u128..=255 {
+            let k = (top << 120) | suffix;
+            assert_eq!(
+                idx.lookup(k, |e| e.unwrap()[0].file_offset),
+                top as u64 * 4096
+            );
+        }
     }
 
     #[test]
@@ -319,7 +357,9 @@ mod tests {
     fn shards_are_independent() {
         let idx = EntityIndex::new();
         let k0: u128 = 0x00FF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
-        let k1: u128 = 0xFF00_0000_0000_0000_0000_0000_0000_0000;
+        let k1 = (1u128..1000)
+            .find(|&k| EntityIndex::shard_of(k) != EntityIndex::shard_of(k0))
+            .expect("distinct shard exists");
         assert_ne!(EntityIndex::shard_of(k0), EntityIndex::shard_of(k1));
         idx.insert(k0, entry(5, 1, 1));
         idx.insert(k1, entry(5, 2, 2));

@@ -151,12 +151,19 @@ impl Superblock {
                 reason: "reserved region is not zero-filled".to_string(),
             });
         }
+        let flags = LittleEndian::read_u32(&page[SB_OFF_FLAGS..]);
+        const SUPPORTED_SB_FLAGS: u32 = SB_FLAG_STRICT_DIRECT_IO;
+        if flags & !SUPPORTED_SB_FLAGS != 0 {
+            return Err(ChronoError::CorruptSuperblock {
+                reason: format!("unsupported superblock flags {flags:#010x}"),
+            });
+        }
         Ok(Self {
             version,
             page_size,
             created_at_ns: LittleEndian::read_u64(&page[SB_OFF_CREATED_AT..]),
             cluster_id: LittleEndian::read_u128(&page[SB_OFF_CLUSTER_ID..]),
-            flags: LittleEndian::read_u32(&page[SB_OFF_FLAGS..]),
+            flags,
         })
     }
 }
@@ -307,6 +314,24 @@ mod tests {
     }
 
     #[test]
+    fn superblock_rejects_unimplemented_and_unknown_flags() {
+        for bad in [SB_FLAG_COMPRESSED_PAYLOADS, 1u32 << 2, u32::MAX] {
+            let mut page = [0u8; PAGE_SIZE];
+            Superblock::new(1, bad, 1).encode(&mut page);
+            assert!(
+                matches!(
+                    Superblock::decode(&page),
+                    Err(ChronoError::CorruptSuperblock { .. })
+                ),
+                "flags {bad:#x} must be rejected"
+            );
+        }
+        let mut ok_page = [0u8; PAGE_SIZE];
+        Superblock::new(1, SB_FLAG_STRICT_DIRECT_IO, 1).encode(&mut ok_page);
+        assert!(Superblock::decode(&ok_page).unwrap().strict_direct_io());
+    }
+
+    #[test]
     fn superblock_rejects_bad_magic() {
         let mut page = [0u8; PAGE_SIZE];
         Superblock::new(1, 0, 1).encode(&mut page);
@@ -367,5 +392,29 @@ mod tests {
         assert_eq!(align_up(1), 4096);
         assert_eq!(align_up(4096), 4096);
         assert_eq!(align_up(4097), 8192);
+    }
+
+    #[test]
+    fn parse_page_header_rejects_dirty_reserved_or_pad_individually() {
+        let mut page = [0u8; PAGE_SIZE];
+        PageHeader::new(1, 0).write(&mut page);
+        page[PH_OFF_RESERVED] = 1;
+        stamp_page_crc(&mut page);
+        assert!(parse_page_header(1, &page).is_err());
+
+        let mut page2 = [0u8; PAGE_SIZE];
+        PageHeader::new(1, 0).write(&mut page2);
+        page2[PH_OFF_PAD] = 1;
+        stamp_page_crc(&mut page2);
+        assert!(parse_page_header(1, &page2).is_err());
+
+        // Superblock accessors return exact encoded values (and PageHeader::write clears stale CRC)
+        let sb = Superblock::new(42, SB_FLAG_STRICT_DIRECT_IO, 123456);
+        assert_eq!(sb.version(), FORMAT_VERSION);
+        assert_eq!(sb.created_at_ns(), 123456);
+        assert_eq!(sb.flags(), SB_FLAG_STRICT_DIRECT_IO);
+        let mut dirty = [0xFFu8; PAGE_SIZE];
+        PageHeader::new(9, 77).write(&mut dirty);
+        assert_eq!(&dirty[PH_OFF_CRC..PH_OFF_CRC + 4], &[0; 4]);
     }
 }

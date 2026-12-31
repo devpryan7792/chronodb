@@ -62,7 +62,10 @@ const _: () = assert!(
 impl RecordHeader {
     /// Header for an in-memory record before its checksum exists.
     pub fn new(lsn: u64, timestamp_ns: u64, entity_id: u128, payload_size: usize) -> Self {
-        debug_assert!(payload_size <= u32::MAX as usize);
+        assert!(
+            payload_size <= u32::MAX as usize,
+            "record payload size {payload_size} exceeds u32::MAX"
+        );
         Self {
             lsn,
             timestamp_ns,
@@ -273,5 +276,30 @@ mod tests {
         assert!(hdr.is_tombstone() && !hdr.continues_on_next_page());
         hdr.flags = REC_FLAG_CONTINUES_ON_NEXT_PAGE;
         assert!(!hdr.is_tombstone() && hdr.continues_on_next_page());
+    }
+
+    #[test]
+    fn record_ref_accessors_and_crc_verify() {
+        let hdr = sample();
+        let mut enc = [0u8; RECORD_HEADER_SIZE];
+        hdr.encode_without_crc(&mut enc);
+        let payload = [1u8, 2, 3];
+        let crc = RecordHeader::compute_record_crc(&enc, &payload);
+        RecordHeader::patch_record_crc(&mut enc, crc);
+        let decoded = RecordHeader::decode(&enc).unwrap();
+        let r = RecordRef {
+            header: decoded,
+            payload: &payload,
+        };
+        let expected_entity = hdr.entity_id;
+        assert_eq!(r.entity_id(), expected_entity);
+        assert_eq!(r.record_crc(), crc);
+        assert!(r.verify_crc_with(&enc));
+        let tampered = [1u8, 2, 4];
+        let bad = RecordRef {
+            header: decoded,
+            payload: &tampered,
+        };
+        assert!(!bad.verify_crc_with(&enc));
     }
 }

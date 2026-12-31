@@ -157,12 +157,44 @@ pub struct PageWriter {
     last_flushed_lsn: u64,
     /// Highest LSN that survived a completed `sync()` (fdatasync applied).
     last_durable_lsn: u64,
+    /// Set after any unrecoverable `write_pages`/`sync_data` error so later
+    /// calls fail closed instead of reusing LSNs or writing past `out`.
+    poisoned: bool,
+}
+
+fn validate_writer_opts(opts: WriterOptions) -> Result<usize> {
+    if opts.write_batch_pages == 0 {
+        return Err(ChronoError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "write_batch_pages must be >= 1",
+        )));
+    }
+    if opts.max_record_payload > u32::MAX as usize {
+        return Err(ChronoError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "max_record_payload exceeds u32::MAX",
+        )));
+    }
+    opts.write_batch_pages
+        .checked_mul(PAGE_SIZE)
+        .ok_or_else(|| {
+            ChronoError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "write_batch_pages * PAGE_SIZE overflows usize",
+            ))
+        })
+}
+
+fn poisoned_err() -> ChronoError {
+    ChronoError::Io(std::io::Error::other(
+        "page writer is poisoned after a previous i/o error",
+    ))
 }
 
 impl PageWriter {
     /// Attaches to a freshly created database file (superblock only).
     pub fn create_for(db: DbFile, opts: WriterOptions) -> Result<Self> {
-        let out_len = opts.write_batch_pages * PAGE_SIZE;
+        let out_len = validate_writer_opts(opts)?;
         let out = AlignedBuf::zeroed(out_len, PAGE_SIZE)?;
         Ok(Self {
             db,
@@ -177,6 +209,7 @@ impl PageWriter {
             first_unwritten_page: 1,
             last_flushed_lsn: 0,
             last_durable_lsn: 0,
+            poisoned: false,
         })
     }
 
@@ -186,13 +219,19 @@ impl PageWriter {
     /// durable (it survived a completed `fdatasync` by construction — a
     /// torn page is cut away by the recovery scan instead).
     pub fn resume_for(db: DbFile, opts: WriterOptions, resume: WriterResume) -> Result<Self> {
-        let out_len = opts.write_batch_pages * PAGE_SIZE;
+        let out_len = validate_writer_opts(opts)?;
+        let next_lsn = resume.last_lsn.checked_add(1).ok_or_else(|| {
+            ChronoError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "resume last_lsn overflow",
+            ))
+        })?;
         let out = AlignedBuf::zeroed(out_len, PAGE_SIZE)?;
         let next_page = resume.next_page.max(1);
         Ok(Self {
             db,
             opts,
-            next_lsn: resume.last_lsn + 1,
+            next_lsn,
             next_page,
             prev_page_max_lsn: resume.prev_page_max_lsn,
             open: OpenPage::fresh(),
@@ -202,6 +241,7 @@ impl PageWriter {
             first_unwritten_page: next_page,
             last_flushed_lsn: resume.last_lsn,
             last_durable_lsn: resume.last_lsn,
+            poisoned: false,
         })
     }
 
@@ -258,6 +298,9 @@ impl PageWriter {
     /// plus the absolute file offset of its header — so the read path can
     /// index the record.
     pub fn append_located(&mut self, rec: StagedRecord) -> Result<AppendOutcome> {
+        if self.poisoned {
+            return Err(poisoned_err());
+        }
         let payload_len = rec.payload.len();
         if payload_len > self.opts.max_record_payload {
             return Err(ChronoError::RecordTooLarge {
@@ -358,6 +401,12 @@ impl PageWriter {
     /// header, stamp the CRC32-C, and stage the page for the positioned
     /// write. Also re-applies the `prev_page_lsn` contract.
     fn close_current_page(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err(poisoned_err());
+        }
+        if self.out_pages >= self.opts.write_batch_pages {
+            self.flush_staging()?;
+        }
         {
             let page = self.page.as_mut_slice();
             page[PAGE_HEADER_SIZE + self.open.used..PAGE_SIZE].fill(0);
@@ -390,11 +439,21 @@ impl PageWriter {
 
     /// One positioned write over every staged page.
     fn flush_staging(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err(poisoned_err());
+        }
         if self.out_pages == 0 {
             return Ok(());
         }
-        self.db
-            .write_pages(self.first_unwritten_page, &self.out, self.out_pages)?;
+        if let Err(e) = self
+            .db
+            .write_pages(self.first_unwritten_page, &self.out, self.out_pages)
+        {
+            // A failed write may have left a partial tail on disk; poison so
+            // subsequent calls never reuse LSNs or overflow `self.out`.
+            self.poisoned = true;
+            return Err(e);
+        }
         self.first_unwritten_page += self.out_pages as u64;
         self.last_flushed_lsn = self.prev_page_max_lsn.max(self.last_flushed_lsn);
         self.out_pages = 0;
@@ -405,17 +464,26 @@ impl PageWriter {
     /// staged pages, `fdatasync(2)` the file. Returns the highest LSN now
     /// durable.
     pub fn sync(&mut self) -> Result<u64> {
+        if self.poisoned {
+            return Err(poisoned_err());
+        }
         if self.open.used > 0 {
             self.close_current_page()?;
         }
         self.flush_staging()?;
-        self.db.sync_data()?;
+        if let Err(e) = self.db.sync_data() {
+            self.poisoned = true;
+            return Err(e);
+        }
         self.last_durable_lsn = self.last_flushed_lsn;
         Ok(self.last_durable_lsn)
     }
 
     /// Pages to the file without fsync — page-cache visibility.
     pub fn flush(&mut self) -> Result<u64> {
+        if self.poisoned {
+            return Err(poisoned_err());
+        }
         if self.open.used > 0 {
             self.close_current_page()?;
         }

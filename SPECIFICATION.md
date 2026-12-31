@@ -1,10 +1,9 @@
 # ChronoDB: Embedded Append-Only Time-Travel Storage Engine
-## Engineering Specification Document (v1.0.0-PROD)
-**Author:** Antigravity Storage & Systems Architecture Group  
+## Engineering Specification Document (v0.1.0)
 **Target Architecture:** Linux (x86_64, aarch64), POSIX-compliant kernels  
-**Primary Language Target:** Rust (MSRV 1.80+) or Zig (0.13+) or C++20  
-**Storage Model:** Append-Only Write-Ahead Log (WAL) + Memory-Mapped Sparse Primary Index (mmap) + AS-OF MVCC Engine  
-**Status:** Approved for Implementation  
+**Primary Language:** Rust (MSRV 1.80+)  
+**Storage Model:** Append-Only 4 KiB Pages + Memory-Mapped Read View + Dense In-Memory Sharded Radix Index  
+**Status:** v0.1.0 Implemented (non-production foundation; see `README.md` FAQ)
 
 ---
 
@@ -40,17 +39,18 @@ Key Architectural Highlights:
                    |                                       |
                    v                                       |
         +----------------------+                           |
-        |  Direct I/O Appender |                           |
+        | Buffered / opt-in    |                           |
+        | O_DIRECT Appender    |                           |
         | (4KB-aligned pages)  |                           |
         +----------+-----------+                           |
                    |                                       |
-                   v (fsync / monotonic)                   v (Binary Search)
+                   v (fdatasync / monotonic)               v (Binary Search)
     +--------------------------------------------------------------+
     |                     chronodb_data.cdb                        |
-    |  +--------------------+----------------+-------------------+ |
-    |  | File Header (64 B) | Data Segments  | Sparse Index Page | |
-    |  | (Magic, Version)   | (Immutable)    | (Timestamp / Pos) | |
-    |  +--------------------+----------------+-------------------+ |
+    |  +---------------------+-----------------------------------+ |
+    |  | Superblock (4096 B) | Data Pages 1..N (Immutable 4 KiB) | |
+    |  | (Magic, Ver, CRC)   | (Header 32 B + Records + Tail 0s) | |
+    |  +---------------------+-----------------------------------+ |
     +--------------------------------------------------------------+
 ```
 
@@ -87,7 +87,7 @@ Offset: `0x00000000`, Size: 4096 bytes (Little-Endian).
 | `0x0C` | `page_size` | `u32` | 4 B | Page size in bytes (fixed: `4096`) |
 | `0x10` | `created_at` | `u64` | 8 B | Unix epoch nanoseconds of creation |
 | `0x18` | `cluster_id` | `u128`| 16 B | Unique 128-bit DB identifier |
-| `0x28` | `flags` | `u32` | 4 B | Bit 0: Strict Direct I/O; Bit 1: Compressed payloads |
+| `0x28` | `flags` | `u32` | 4 B | Bit 0: Strict Direct I/O (`O_DIRECT`, enforced on reopen); Bit 1: Compressed payloads (reserved, currently rejected by `Superblock::decode`; unknown bits rejected) |
 | `0x2C` | `reserved` | `[u8; 4048]` | 4048 B | Zero-padded for future extensions |
 | `0xFFC`| `checksum` | `u32` | 4 B | CRC32-C of bytes `0x00..0xFFB` |
 
@@ -113,7 +113,12 @@ Every record data page starts with a 32-byte header:
 |                           Reserved                            |
 |                           (32-bit)                            |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                             Pad                               |
+|                           (32-bit)                            |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
+
+Both `Reserved` (bytes `24..28`) and `Pad` (bytes `28..32`) are zero on write and verified zero on read.
 
 ### 2.4 Event Record Binary Layout
 Within a page, events are serialized contiguously:
@@ -145,9 +150,9 @@ pub struct RecordHeader {
   * Readers access the file via read-only memory map (`mmap` with `MAP_SHARED`).
   * Readers never read past the atomic `committed_lsn` published by the writer.
 
-### 3.2 In-Memory Sparse Index Structure
-To support sub-millisecond queries without scanning the entire disk file:
-* An in-memory concurrent radix tree (or ART - Adaptive Radix Tree) maps `(entity_id) -> Vec<SparseIndexEntry>`.
+### 3.2 Dense In-Memory Sharded Radix Index
+To support sub-microsecond queries without scanning the disk file:
+* A 256-shard concurrent radix trie (SplitMix64-hashed `u128` shard selection, traversing all 16 key bytes with fanout stages 4 → 16 → 48 → 256) maps `entity_id -> Vec<SparseIndexEntry>`. (The entry struct retains the name `SparseIndexEntry`, though the index is dense — one entry per record.)
 * Each `SparseIndexEntry` contains:
   ```rust
   pub struct SparseIndexEntry {
@@ -156,7 +161,7 @@ To support sub-millisecond queries without scanning the entire disk file:
       pub file_offset: u64,
   }
   ```
-* Because entries for any given entity are ordered chronologically by design, finding the state at `timestamp_t` reduces to a standard binary search / `partition_point` over the entity's entry slice.
+* Because entries for any given entity are ordered chronologically by design (starting from `timestamp_ns == 0` if desired; `u64::MAX` saturates the monotonic clock), `get_as_of` binary-searches for `timestamp_ns <= query_timestamp` and `scan_history` binary-searches both bounds of `[from_ns, to_ns]`.
 
 ---
 
@@ -166,22 +171,22 @@ To support sub-millisecond queries without scanning the entire disk file:
 ```rust
 pub trait ChronoEngine {
     /// Appends a new immutable event. Returns the assigned monotonic LSN.
-    fn append(&self, entity_id: u128, payload: &[u8]) -> Result<u64, ChronoError>;
+    fn append(&self, entity_id: u128, payload: &[u8]) -> Result<u64>;
 
-    /// Appends a batch of events atomically in a single page write.
-    fn append_batch(&self, events: &[(u128, &[u8])]) -> Result<Vec<u64>, ChronoError>;
+    /// Appends events in atomic chunks (bounded by `max_batch_records`, ack slab, and ring capacity).
+    fn append_batch(&self, events: &[(u128, &[u8])]) -> Result<Vec<u64>>;
 
     /// Returns the exact state/record of an entity AS OF a given point in time.
-    fn get_as_of(&self, entity_id: u128, timestamp_ns: u64) -> Result<Option<RecordRef>, ChronoError>;
+    fn get_as_of(&self, entity_id: u128, timestamp_ns: u64) -> Result<Option<ReadRecord<'_>>>;
 
     /// Streams all events for an entity within a time window [from_ns, to_ns].
-    fn scan_history(&self, entity_id: u128, from_ns: u64, to_ns: u64) -> Result<RecordIterator, ChronoError>;
+    fn scan_history(&self, entity_id: u128, from_ns: u64, to_ns: u64) -> Result<HistoryIter<'_>>;
 
-    /// Returns the most recent record of an entity.
-    fn get_latest(&self, entity_id: u128) -> Result<Option<RecordRef>, ChronoError>;
+    /// Returns the most recent record of an entity (including tombstones).
+    fn get_latest(&self, entity_id: u128) -> Result<Option<ReadRecord<'_>>>;
 
-    /// Flushes all staged pages to durable storage.
-    fn sync(&self) -> Result<(), ChronoError>;
+    /// Flushes all staged pages to durable storage and returns the durable LSN.
+    fn sync(&self) -> Result<u64>;
 }
 ```
 
@@ -202,35 +207,40 @@ pub trait ChronoEngine {
 If power is severed while a 4096-byte page is being written to disk, flash memory / physical drives may only write 512 bytes or 2048 bytes, leaving the page in an inconsistent, torn state.
 
 ### 5.2 Recovery Protocol on Boot
-When `ChronoDB::open("data.cdb")` is called:
-1. **Validate Superblock:** Check magic bytes `"CHRONODB"` and verify superblock CRC32. If corrupt, abort with `CorruptSuperblock`.
-2. **Sequential Page Scan from Last Checkpoint:**
-   * Read Page Header at offset $P$.
-   * Compute CRC32-C over the full 4096 bytes.
-   * Verify monotonic invariant: `page.epoch == prev_page.epoch + 1` and `page.lsn > prev_page.lsn`.
-3. **Truncation of Incomplete Tail:**
-   * If a page fails checksum or has incomplete bytes at EOF:
-   * Truncate the file back to the last valid 4096-byte boundary using `ftruncate(fd, last_valid_offset)`.
-   * Log recovery message: `RECOVER: Truncated N corrupt uncommitted bytes at file tail`.
+When `Engine::open(path, opts)` is called, it runs strictly with `OpenOptions { repair: false }` so corrupt files fail closed without silent truncation. Pass `OpenOptions { repair: true }` (or run `chronoctl recover` / `chronoctl verify --repair`) to opt into tail truncation:
+1. **Validate Superblock:** Check magic bytes `"CHRONODB"`, superblock CRC32-C, format version, page size, zeroed reserved region, and supported flags (`SB_FLAG_STRICT_DIRECT_IO` only; unknown/unimplemented flags fail with `CorruptSuperblock`). If `SB_FLAG_STRICT_DIRECT_IO` is set, `O_DIRECT` is enabled on the locked fd.
+2. **Sequential Page Scan (validate-before-emit):**
+   * Read Page Header at offset $P$, verify CRC32-C over the full 4096 bytes, reserved/pad words zero, `page_epoch == P`, `prev_page_lsn` continuity, contiguous LSNs, strictly increasing timestamps, record CRCs, zero tail, `record_count`, and `PAGE_FLAG_CLOSED`.
+   * The entire page is validated before any record on it is emitted to the index visitor or report.
+3. **Truncation of Incomplete/Corrupt Tail (opt-in `repair: true`):**
+   * If a page fails validation or an in-flight spanning record is incomplete at EOF, truncate back to the first page of the damaged/incomplete record via `ftruncate` and update `free_tail_pages`.
+   * `chronoctl recover` logs `RECOVER: Truncated N corrupt uncommitted bytes at file tail`.
 
 ---
 
-## 6. CLI & Embedded Tooling (`chronoctl`)
+## 6. CLI & Embedded Tooling (`chronoctl` and `chronodb`)
 
-The repository includes a companion diagnostic binary `chronoctl`:
+The repository includes `chronoctl` (inspection/verification/recovery) and `chronodb` (benchmark harnesses). Both reject unknown flags, handle `BrokenPipe` (`SIGPIPE`) by exiting `0`, and `chronoctl query` requires `0x` for non-UUID hex IDs, valid calendar dates, explicit timezones (`Z` or `±HH:MM`), and checked `u64` nanosecond bounds.
 
 ```bash
 # Display storage engine statistics, total pages, and integrity status
 chronoctl inspect path/to/database.cdb
 
-# Query an entity at an exact historical timestamp
+# Query an entity at an exact historical timestamp (UUID, 0x-hex, or decimal ID)
 chronoctl query path/to/database.cdb --id "018f2d8b-7b00-7c2a-96e0-7984f4f34f71" --as-of "2026-10-18T10:00:00Z"
 
-# Stream the most recent N records (default 10; --follow not yet implemented)
+# Print the most recent N records (default 10; --follow not yet implemented)
 chronoctl tail path/to/database.cdb 20
 
-# Verify CRC32-C checksum on every single page in the database (strict by default; pass --repair to truncate)
+# Verify CRC32-C checksum on every single page (strict by default; pass --repair to truncate)
 chronoctl verify path/to/database.cdb
+
+# Boot recovery path: validate, repair torn tail, rebuild index, resume, and close
+chronoctl recover path/to/database.cdb
+
+# Benchmark harnesses (--help / -h supported)
+chronodb bench --file /tmp/bench.cdb --records 10000 --payload 128 --threads 1
+chronodb readbench --help
 ```
 
 ---
@@ -267,7 +277,7 @@ chronoctl verify path/to/database.cdb
 
 ### Phase 5: Verification & Adversarial Fuzzing (Days 16–18)
 - [x] Build Power-Loss Simulator test harness: spawn writer, send `SIGKILL` or simulate torn-writes with randomized bit-flips, verify recovery never loses previously acknowledged transactions.
-  - `tests/crash_recovery.rs`: a child process (test binary re-exec, no `fork`) appends under `PerBatch` durability and is `SIGKILL`ed mid-append — every acknowledged LSN must survive recovery byte-exact (*completeness*); a 120-case fuzz loop then cuts the tail at a random offset, cuts page-aligned, or flips random bits past the superblock and asserts recovery yields a contiguous byte-exact prefix of acknowledged records, never inventing one (*soundness*), while superblock damage refuses to open and leaves the file untouched.
+  - `tests/crash_recovery.rs`: a child process (`#[ignore]`d test helper re-exec'd with `--exact crash_child_writer --ignored`) appends under `PerBatch` durability and is `SIGKILL`ed mid-append — every acknowledged LSN must survive recovery byte-exact (*completeness*); a 120-case deterministic tail-damage loop then cuts the tail at a random offset, cuts page-aligned, or flips random bits past the superblock and asserts recovery yields a contiguous byte-exact prefix of acknowledged records (*soundness*), while superblock damage refuses to open and leaves the file untouched. Note: tests run on `tmpfs` (where `fdatasync` is a no-op); kernel `dm-log-writes`, coverage-guided fuzzing, and `cargo-miri` are not yet run in CI.
   - The fuzz loop found and fixed two real scanner bugs: in-flight spanning fragments were reported as completed records, and cutting a torn trailing record left a stale page high-water mark, so a resumed writer later failed the strict scan with a "non-zero page after a free page" hole. The scanner now reports completed records only and rolls the page cursor back to the damaged record's first fragment page.
 - [x] Run benchmark suite comparing read latency against SQLite and DuckDB.
   - `chronodb readbench` builds a fresh dataset (default 200k records × 64 B over 1k entities, batches of 4096) and measures as-of point queries, latest lookups and per-entity history scans with per-call percentiles, emitting the dataset and the exact query sets as TSV plus a JSON summary. `bench/compare_read.py` replays those same query sets against SQLite (stdlib `sqlite3`, defaults and 256 MiB `mmap_size`) and DuckDB (isolated venv), see `bench/README.md` for methodology and caveats.

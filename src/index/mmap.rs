@@ -29,9 +29,10 @@ use parking_lot::RwLock;
 use crate::error::{ChronoError, Result};
 use crate::storage::page::PAGE_SIZE_U64;
 
-/// Extra mapping slack past the file end; growth within this window reuses
-/// the last region without a new `mmap` call.
+/// Initial extra mapping slack past the file end; subsequent regions double
+/// slack up to [`MAX_MAP_SLACK`] so VMA count grows logarithmically (`O(log F)`).
 const MAP_SLACK: u64 = 4 << 20;
+const MAX_MAP_SLACK: u64 = 64 << 20;
 
 /// One append-only mapped region `[start, start + len)` of the file.
 struct Region {
@@ -68,11 +69,25 @@ pub struct MmapManager {
 }
 
 impl MmapManager {
-    /// Opens `path` read-only. `overlap` must be at least the largest total
+    /// Opens `path` read-only while holding a shared `flock(LOCK_SH)` so
+    /// external writers or tail repairs cannot truncate the file underneath
+    /// live slices (`SIGBUS`). `overlap` must be at least the largest total
     /// record size (header + payload) the engine can produce.
     pub fn open(path: &Path, overlap: u64) -> Result<Self> {
         let file = File::open(path)?;
-        Ok(Self {
+        crate::storage::file::lock_shared(&file, path)?;
+        Ok(Self::from_file(file, path, overlap))
+    }
+
+    /// Internal constructor used by [`crate::engine::Engine`], which already
+    /// holds `LOCK_EX` on the same path for the engine's entire lifetime.
+    pub(crate) fn open_unlocked(path: &Path, overlap: u64) -> Result<Self> {
+        let file = File::open(path)?;
+        Ok(Self::from_file(file, path, overlap))
+    }
+
+    fn from_file(file: File, path: &Path, overlap: u64) -> Self {
+        Self {
             file,
             path: path.to_path_buf(),
             state: RwLock::new(State {
@@ -81,7 +96,7 @@ impl MmapManager {
             }),
             overlap: overlap.max(PAGE_SIZE_U64),
             mapped_bytes: AtomicU64::new(0),
-        })
+        }
     }
 
     /// Path of the mapped file.
@@ -93,19 +108,55 @@ impl MmapManager {
     /// writer thread is the only production caller. Returns the observed
     /// file length.
     pub fn refresh(&self) -> Result<u64> {
+        self.refresh_to(u64::MAX)
+    }
+
+    /// Maps file bytes up to `valid_len.min(file_len)` so callers with
+    /// preallocated trailing zero pages never expose unwritten slack.
+    pub fn refresh_to(&self, valid_len: u64) -> Result<u64> {
         let file_len = self.file.metadata().map_err(ChronoError::Io)?.len();
+        let target = valid_len.min(file_len);
         let mut st = self.state.write();
-        if file_len <= st.upto {
+        if target <= st.upto {
             return Ok(st.upto);
         }
         let last_extent_end = st.regions.last().map_or(0, |r| r.start + r.len as u64);
-        if file_len > last_extent_end {
+        if target > last_extent_end {
             // Start overlapping the previous coverage: a record ending in
             // the new range starts at ≥ end - max_record_extent, which the
             // overlap guarantees to be inside the new region.
             let start = align_down_page(st.upto.saturating_sub(self.overlap));
-            let end = align_up_page(file_len).saturating_add(MAP_SLACK);
-            let len = (end - start) as usize;
+            let aligned_target = align_up_page(target).ok_or_else(|| {
+                ChronoError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("mmap target offset overflow for {target} bytes"),
+                ))
+            })?;
+            let slack = if st.regions.is_empty() {
+                MAP_SLACK
+            } else {
+                let prev_len = st.regions.last().map_or(MAP_SLACK, |r| r.len as u64);
+                prev_len.clamp(MAP_SLACK, MAX_MAP_SLACK)
+            };
+            let end = aligned_target.saturating_add(slack);
+            let len_u64 = end.checked_sub(start).ok_or_else(|| {
+                ChronoError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "mmap region length underflow",
+                ))
+            })?;
+            let len = usize::try_from(len_u64).map_err(|_| {
+                ChronoError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("mmap region length {len_u64} exceeds usize::MAX"),
+                ))
+            })?;
+            let off_t = libc::off_t::try_from(start).map_err(|_| {
+                ChronoError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("mmap offset {start} exceeds off_t::MAX"),
+                ))
+            })?;
             let ptr = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -113,7 +164,7 @@ impl MmapManager {
                     libc::PROT_READ,
                     libc::MAP_SHARED,
                     std::os::unix::io::AsRawFd::as_raw_fd(&self.file),
-                    start as libc::off_t,
+                    off_t,
                 )
             };
             if ptr == libc::MAP_FAILED {
@@ -126,8 +177,8 @@ impl MmapManager {
             });
             self.mapped_bytes.fetch_add(len as u64, Ordering::Relaxed);
         }
-        st.upto = file_len;
-        Ok(file_len)
+        st.upto = target;
+        Ok(target)
     }
 
     /// Bytes covered by the most recent refresh (excludes mapped slack).
@@ -169,15 +220,19 @@ impl MmapManager {
         if end > st.upto {
             return None;
         }
-        for region in st.regions.iter().rev() {
-            let r_end = region.start + region.len as u64;
-            if offset >= region.start && end <= r_end {
-                let at = (offset - region.start) as usize;
-                // SAFETY: bounds checked against the region's mapping; the
-                // mapping is stable (never remapped/unmapped before drop)
-                // and read-only, and `end <= upto` excludes slack pages.
-                return Some(unsafe { std::slice::from_raw_parts(region.ptr.add(at), len) });
-            }
+        // Region end offsets are strictly increasing, so binary search finds
+        // the earliest region covering `end` in O(log R).
+        let idx = st
+            .regions
+            .partition_point(|r| r.start + (r.len as u64) < end);
+        let region = st.regions.get(idx)?;
+        let r_end = region.start + region.len as u64;
+        if offset >= region.start && end <= r_end {
+            let at = (offset - region.start) as usize;
+            // SAFETY: bounds checked against the region's mapping; the
+            // mapping is stable (never remapped/unmapped before drop)
+            // and read-only, and `end <= upto` excludes slack pages.
+            return Some(unsafe { std::slice::from_raw_parts(region.ptr.add(at), len) });
         }
         None
     }
@@ -201,8 +256,9 @@ fn align_down_page(v: u64) -> u64 {
 }
 
 #[inline]
-fn align_up_page(v: u64) -> u64 {
-    v.div_ceil(PAGE_SIZE_U64) * PAGE_SIZE_U64
+fn align_up_page(v: u64) -> Option<u64> {
+    v.checked_add(PAGE_SIZE_U64 - 1)
+        .map(|x| x & !(PAGE_SIZE_U64 - 1))
 }
 
 impl std::fmt::Debug for MmapManager {
@@ -356,6 +412,14 @@ mod tests {
         // …while a range crossing the *last* region's extent end is absent.
         let past = mm.mapped_extent_end() - 10;
         assert!(mm.slice(past, 100).is_none());
+    }
+
+    #[test]
+    fn align_up_page_rejects_overflow() {
+        assert_eq!(align_up_page(0), Some(0));
+        assert_eq!(align_up_page(1), Some(PAGE_SIZE_U64));
+        assert_eq!(align_up_page(u64::MAX), None);
+        assert_eq!(align_up_page(u64::MAX - 10), None);
     }
 
     #[test]
