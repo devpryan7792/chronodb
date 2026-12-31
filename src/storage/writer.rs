@@ -302,6 +302,12 @@ impl PageWriter {
             return Err(poisoned_err());
         }
         let payload_len = rec.payload.len();
+        if rec.flags & !REC_FLAG_TOMBSTONE != 0 {
+            return Err(ChronoError::CorruptRecord {
+                offset: 0,
+                reason: format!("invalid caller record flags {:#06x}", rec.flags),
+            });
+        }
         if payload_len > self.opts.max_record_payload {
             return Err(ChronoError::RecordTooLarge {
                 size: payload_len,

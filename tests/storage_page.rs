@@ -443,7 +443,7 @@ fn all_zero_region_after_valid_pages_is_free_space_not_corruption() {
 }
 
 #[test]
-fn scanner_truncate_on_visitor_error_returns_page_index_not_bytes() {
+fn scanner_does_not_truncate_valid_pages_on_visitor_error() {
     let dir = tempfile::tempdir().unwrap();
     let (path, db) = fresh_db(&dir, 0);
     let mut w = writer_for(db);
@@ -458,7 +458,7 @@ fn scanner_truncate_on_visitor_error_returns_page_index_not_bytes() {
 
     let (db2, _sb) = DbFile::open(&path).unwrap();
     let mut visited = Vec::new();
-    let report = scan_and_validate(&db2, true, |rec| {
+    let err = scan_and_validate(&db2, true, |rec| {
         if rec.lsn() == 9 {
             return Err(ChronoError::CorruptRecord {
                 offset: 0,
@@ -468,14 +468,15 @@ fn scanner_truncate_on_visitor_error_returns_page_index_not_bytes() {
         visited.push(rec.lsn());
         Ok(())
     })
-    .unwrap();
+    .expect_err("visitor error must propagate instead of silently truncating valid pages");
 
-    // Must stop cleanly at page 9 (truncating pages 9..=10) without
-    // jumping backwards or re-visiting earlier pages.
+    assert!(
+        err.to_string().contains("injected visitor error"),
+        "expected original visitor error, got: {err}"
+    );
     assert_eq!(visited, (1..=8).collect::<Vec<u64>>());
-    assert_eq!(report.truncated_bytes, Some(2 * PAGE_SIZE_U64));
-    assert_eq!(report.pages.len(), 8);
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), 9 * PAGE_SIZE_U64);
+    // Superblock + all 10 valid data pages must remain intact.
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 11 * PAGE_SIZE_U64);
 }
 
 #[test]

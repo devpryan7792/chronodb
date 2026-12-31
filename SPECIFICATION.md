@@ -16,7 +16,7 @@ Traditional relational databases (PostgreSQL, MySQL) and key-value stores (Rocks
 3. **Heavy Footprint:** Systems like DuckDB or ClickHouse are analytical powerhouses but carry large dependencies, lack embeddable sub-millisecond point-write guarantees, and do not provide zero-copy memory-mapped point lookups.
 
 ### 1.2 The Solution: ChronoDB
-`ChronoDB` is an embeddable, single-file, zero-dependency, crash-resilient storage engine designed exclusively for append-only, immutable event logs and high-throughput time-travel queries. 
+`ChronoDB` is an embeddable, single-file, minimal-dependency (4 runtime crates), crash-resilient storage engine designed exclusively for append-only, immutable event logs and high-throughput time-travel queries. 
 
 Key Architectural Highlights:
 * **Zero Mutation:** Data pages are write-once, append-only.

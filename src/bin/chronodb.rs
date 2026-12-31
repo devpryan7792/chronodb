@@ -182,7 +182,7 @@ fn run_write(args: &BenchArgs) -> Result<(), Box<dyn std::error::Error>> {
         let share = args.records / args.threads as u64
             + u64::from((t as u64) < args.records % args.threads as u64);
         handles.push(std::thread::spawn(move || -> Result<Vec<u64>, String> {
-            let mut lsns = Vec::with_capacity(share as usize);
+            let mut lsns = Vec::with_capacity((share as usize).min(65_536));
             for _ in 0..share {
                 lsns.push(
                     engine

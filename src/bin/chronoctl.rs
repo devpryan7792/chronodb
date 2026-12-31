@@ -283,7 +283,7 @@ fn cmd_tail(args: &[String]) -> ExitCode {
 
 fn tail(path: &Path, count: usize) -> Result<()> {
     let db = DbFile::open_read_only(path)?.0;
-    let mut ring: VecDeque<TailRow> = VecDeque::with_capacity(count.saturating_add(1));
+    let mut ring: VecDeque<TailRow> = VecDeque::with_capacity(count.saturating_add(1).min(4096));
     chronodb::storage::scanner::for_each_record(&db, false, |rec: RecordView<'_>| {
         if ring.len() == count {
             ring.pop_front();

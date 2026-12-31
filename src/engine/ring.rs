@@ -276,6 +276,37 @@ impl SpscRing {
         ContigStatus::Full
     }
 
+    /// Writes one frame at `tail_cursor` WITHOUT advancing `self.tail`, returning
+    /// the new `tail_cursor`. Caller must have reserved contiguous space via
+    /// `prepare_contiguous(total)` so no wrap occurs mid-batch, and must publish
+    /// the final cursor once via `self.tail.0.store(cursor, Ordering::Release)`.
+    #[inline]
+    fn stage_frame_unchecked(&self, tail_cursor: usize, kind: u32, body: &[u8]) -> usize {
+        let total = Self::frame_bytes(body.len());
+        let idx = tail_cursor & self.mask;
+        debug_assert!(idx + total <= self.cap, "contiguous batch space required");
+        let mut hdr = [0u8; FRAME_HEADER];
+        LE::write_u32(&mut hdr[0..4], body.len() as u32);
+        LE::write_u32(&mut hdr[4..FRAME_HEADER], kind);
+        let body_at = idx + FRAME_HEADER;
+        let aligned_body = align8(body.len());
+        // SAFETY: producer exclusively owns `[idx, idx + total)` until `self.tail` advances.
+        unsafe {
+            ptr::copy_nonoverlapping(hdr.as_ptr(), self.ptr.add(idx), FRAME_HEADER);
+            if !body.is_empty() {
+                ptr::copy_nonoverlapping(body.as_ptr(), self.ptr.add(body_at), body.len());
+            }
+            if aligned_body > body.len() {
+                ptr::write_bytes(
+                    self.ptr.add(body_at + body.len()),
+                    0,
+                    aligned_body - body.len(),
+                );
+            }
+        }
+        tail_cursor.wrapping_add(total)
+    }
+
     /// Tries to publish one `kind` frame. `false` ⇒ ring full (or a `PAD`
     /// wrap marker was emitted so the consumer can advance `head` to index 0).
     pub fn write_frame(&self, kind: u32, body: &[u8]) -> bool {
@@ -1029,10 +1060,13 @@ impl Chain {
                     }
                 }
             }
+            let mut cursor = self.ring.tail.0.load(Ordering::Relaxed);
             let mut begin_body = [0u8; 8];
             LE::write_u64(&mut begin_body[..], chunk.len() as u64);
-            let pushed_begin = self.ring.write_frame(frame::BATCH_BEGIN, &begin_body);
-            debug_assert!(pushed_begin, "contiguous space reserved upfront");
+            cursor = self
+                .ring
+                .stage_frame_unchecked(cursor, frame::BATCH_BEGIN, &begin_body);
+            let mut body = Vec::new();
             for (i, ((entity_id, payload), &ticket)) in
                 chunk.iter().zip(chunk_tickets.iter()).enumerate()
             {
@@ -1044,13 +1078,19 @@ impl Chain {
                     flags: 0,
                     payload,
                 };
-                let mut body = vec![0u8; frame.wire_len()];
+                body.clear();
+                body.resize(frame.wire_len(), 0);
                 frame.encode_into(&mut body);
-                let ok = self.ring.write_frame(frame::RECORD, &body);
-                debug_assert!(ok, "contiguous space reserved upfront");
+                cursor = self
+                    .ring
+                    .stage_frame_unchecked(cursor, frame::RECORD, &body);
             }
-            let pushed_end = self.ring.write_frame(frame::BATCH_END, &[]);
-            debug_assert!(pushed_end, "contiguous space reserved upfront");
+            cursor = self
+                .ring
+                .stage_frame_unchecked(cursor, frame::BATCH_END, &[]);
+            // Publish the entire BATCH_BEGIN..BATCH_END span atomically so the
+            // consumer can never observe a torn half-batch.
+            self.ring.tail.0.store(cursor, Ordering::Release);
             self.commit_time(base_ts + (end - 1) as u64);
             self.notify_wake();
 

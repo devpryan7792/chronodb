@@ -23,7 +23,8 @@ use crate::storage::page::{
     PAGE_SIZE, PAGE_SIZE_U64,
 };
 use crate::storage::record::{
-    record_encoded_len, RecordHeader, RecordRef, RECORD_HEADER_SIZE, RH_OFF_RECORD_CRC,
+    record_encoded_len, RecordHeader, RecordRef, RECORD_HEADER_SIZE,
+    REC_FLAG_CONTINUES_ON_NEXT_PAGE, REC_FLAG_TOMBSTONE, RH_OFF_RECORD_CRC,
 };
 
 const ZEROS4: [u8; 4] = [0; 4];
@@ -128,10 +129,19 @@ where
     // unreachable either way, since reads are page-aligned).
     let mut truncated_base = 0u64;
     let partial = file_len % PAGE_SIZE_U64;
-    if truncate_tail && partial != 0 {
-        file_len -= partial;
-        db.truncate_to_len(file_len)?;
-        truncated_base = partial;
+    if partial != 0 {
+        if truncate_tail {
+            file_len -= partial;
+            db.truncate_to_len(file_len)?;
+            truncated_base = partial;
+        } else {
+            return Err(ChronoError::CorruptPage {
+                page_index: file_len / PAGE_SIZE_U64,
+                reason: format!(
+                    "sub-page torn tail of {partial} byte(s) (file length {file_len} is not page-aligned)"
+                ),
+            });
+        }
     }
     let file_pages = file_len / PAGE_SIZE_U64;
     let job = ScanJob {
@@ -159,6 +169,12 @@ where
     F: FnMut(RecordView<'_>) -> Result<()>,
 {
     for_each_record(db, truncate_tail, visit)
+}
+
+enum PageOutcome {
+    Valid,
+    Truncated,
+    VisitorError(ChronoError),
 }
 
 struct Pending {
@@ -216,17 +232,16 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
             }
 
             match self.process_page(page_iter, &mut report) {
-                Ok(()) => page_iter += 1,
-                Err(e) => {
-                    if self.truncate_tail {
-                        page_iter = self.truncate_from(page_iter, &mut report)?;
-                        if page_iter >= self.file_pages {
-                            break;
-                        }
-                        continue;
-                    }
+                Ok(PageOutcome::Valid) => page_iter += 1,
+                Ok(PageOutcome::Truncated) => {
+                    // `cut_to` already updated `self.file_pages` to `keep <= page_iter`.
+                    break;
+                }
+                Ok(PageOutcome::VisitorError(e)) => {
+                    // Valid page bytes failed caller visitor: never truncate valid on-disk pages.
                     return Err(e);
                 }
+                Err(e) => return Err(e),
             }
         }
 
@@ -318,12 +333,28 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
         }
     }
 
-    fn process_page(&mut self, page_index: u64, report: &mut ScanReport) -> Result<()> {
+    /// Truncate-or-propagate shortcut shared by page-level corruption sites.
+    #[inline]
+    fn decide_page(
+        &mut self,
+        bad_page: u64,
+        e: ChronoError,
+        report: &mut ScanReport,
+    ) -> Result<PageOutcome> {
+        if self.truncate_tail {
+            self.truncate_from(bad_page, report)?;
+            Ok(PageOutcome::Truncated)
+        } else {
+            Err(e)
+        }
+    }
+
+    fn process_page(&mut self, page_index: u64, report: &mut ScanReport) -> Result<PageOutcome> {
         let header = {
             let page: &[u8; PAGE_SIZE] = self.page.as_slice().try_into().expect("PAGE_SIZE page");
             match parse_page_header(page_index, page) {
                 Ok(h) => h,
-                Err(e) => return self.decide(page_index, e, report),
+                Err(e) => return self.decide_page(page_index, e, report),
             }
         };
 
@@ -336,7 +367,7 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                     header.page_epoch
                 ),
             );
-            return self.decide(page_index, e, report);
+            return self.decide_page(page_index, e, report);
         }
         if header.prev_page_lsn != self.prev_touched {
             let e = self.corrupt(
@@ -346,7 +377,15 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                     header.prev_page_lsn, self.prev_touched
                 ),
             );
-            return self.decide(page_index, e, report);
+            return self.decide_page(page_index, e, report);
+        }
+        let known_page_flags = PAGE_FLAG_CLOSED | PAGE_FLAG_STARTS_WITH_CONTINUATION;
+        if header.flags & !known_page_flags != 0 {
+            let e = self.corrupt(
+                page_index,
+                format!("page header carries unknown flags {:#06x}", header.flags),
+            );
+            return self.decide_page(page_index, e, report);
         }
         let starts_cont = header.flags & PAGE_FLAG_STARTS_WITH_CONTINUATION != 0;
         if starts_cont != self.pending.is_some() {
@@ -359,7 +398,7 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                      PAGE_FLAG_STARTS_WITH_CONTINUATION flag"
                 },
             );
-            return self.decide(page_index, e, report);
+            return self.decide_page(page_index, e, report);
         }
 
         let mut off = PAGE_HEADER_SIZE;
@@ -413,9 +452,9 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                     let e = ChronoError::RecordChecksumMismatch {
                         lsn: pending.header.lsn,
                     };
-                    // `self.pending` is still intact, so `decide` cuts from
+                    // `self.pending` is still intact, so `decide_page` cuts from
                     // `pending.start_page`.
-                    return self.decide(pending.start_page, e, report);
+                    return self.decide_page(pending.start_page, e, report);
                 }
                 pending_completes = Some((
                     pending.header,
@@ -437,19 +476,29 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                 if fragments == u16::MAX {
                     let e =
                         self.corrupt(page_index, "fragment count exceeds the u16 header capacity");
-                    return self.decide(page_index, e, report);
+                    return self.decide_page(page_index, e, report);
                 }
                 let raw = &page[off..PAGE_SIZE];
                 let rec = match RecordHeader::decode(raw) {
                     Ok(h) => h,
-                    Err(e) => return self.decide(page_index, e, report),
+                    Err(e) => return self.decide_page(page_index, e, report),
                 };
+                let known_rec_flags = REC_FLAG_TOMBSTONE | REC_FLAG_CONTINUES_ON_NEXT_PAGE;
+                if rec.flags & !known_rec_flags != 0 {
+                    let bad_lsn = rec.lsn;
+                    let bad_flags = rec.flags;
+                    let e = self.corrupt(
+                        page_index,
+                        format!("record {bad_lsn} carries unknown flags {bad_flags:#06x}"),
+                    );
+                    return self.decide_page(page_index, e, report);
+                }
                 if rec.lsn != next_lsn {
                     let e = ChronoError::NonMonotonicLsn {
                         previous: next_lsn.saturating_sub(1),
                         current: rec.lsn,
                     };
-                    return self.decide(page_index, e, report);
+                    return self.decide_page(page_index, e, report);
                 }
                 if let Some(prev_ts) = last_ts {
                     if rec.timestamp_ns <= prev_ts {
@@ -457,7 +506,7 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                             previous: prev_ts,
                             current: rec.timestamp_ns,
                         };
-                        return self.decide(page_index, e, report);
+                        return self.decide_page(page_index, e, report);
                     }
                 }
 
@@ -467,6 +516,16 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                 let complete_here = take as u64 == payload_size as u64;
 
                 if complete_here {
+                    if rec.continues_on_next_page() {
+                        let bad_lsn = rec.lsn;
+                        let e = self.corrupt(
+                            page_index,
+                            format!(
+                                "record {bad_lsn} sets REC_FLAG_CONTINUES_ON_NEXT_PAGE but fits completely on this page"
+                            ),
+                        );
+                        return self.decide_page(page_index, e, report);
+                    }
                     let payload_start = off + RECORD_HEADER_SIZE;
                     let payload_end = payload_start + take;
                     let crc = RecordHeader::compute_record_crc(
@@ -475,7 +534,7 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                     );
                     if crc != rec.record_crc {
                         let e = ChronoError::RecordChecksumMismatch { lsn: rec.lsn };
-                        return self.decide(page_index, e, report);
+                        return self.decide_page(page_index, e, report);
                     }
                     fragments += 1;
                     used = payload_end;
@@ -500,7 +559,7 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                                  room {room})"
                             ),
                         );
-                        return self.decide(page_index, e, report);
+                        return self.decide_page(page_index, e, report);
                     }
                     let payload_start = off + RECORD_HEADER_SIZE;
                     let payload_end = payload_start + take;
@@ -535,13 +594,13 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                     page_index,
                     "payload tail after the last record contains non-zero bytes",
                 );
-                return self.decide(page_index, e, report);
+                return self.decide_page(page_index, e, report);
             }
         }
 
         if fragments == 0 {
             let e = self.corrupt(page_index, "no record fragment in a data page");
-            return self.decide(page_index, e, report);
+            return self.decide_page(page_index, e, report);
         }
         if header.record_count != fragments {
             let e = self.corrupt(
@@ -551,11 +610,11 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                     header.record_count, fragments
                 ),
             );
-            return self.decide(page_index, e, report);
+            return self.decide_page(page_index, e, report);
         }
         if header.flags & PAGE_FLAG_CLOSED == 0 {
             let e = self.corrupt(page_index, "on-disk page is not marked PAGE_FLAG_CLOSED");
-            return self.decide(page_index, e, report);
+            return self.decide_page(page_index, e, report);
         }
 
         // --- 4. entire page validated: emit and commit state =================
@@ -584,7 +643,7 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                 let lsn = view.lsn();
                 if let Err(e) = (self.visit)(view) {
                     self.span_payload.truncate(prev_len);
-                    return Err(e);
+                    return Ok(PageOutcome::VisitorError(e));
                 }
                 self.pending = None;
                 self.span_payload.clear();
@@ -604,7 +663,9 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
                 start_offset: rec.start_offset,
                 pages_spanned: 1,
             };
-            (self.visit)(view)?;
+            if let Err(e) = (self.visit)(view) {
+                return Ok(PageOutcome::VisitorError(e));
+            }
             self.next_lsn = rec.header.lsn + 1;
             self.last_ts = Some(rec.header.timestamp_ns);
             self.records += 1;
@@ -639,6 +700,6 @@ impl<'a, F: FnMut(RecordView<'_>) -> Result<()>> ScanJob<'a, F> {
             max_lsn: page_max_lsn,
         });
         self.prev_touched = page_max_lsn;
-        Ok(())
+        Ok(PageOutcome::Valid)
     }
 }

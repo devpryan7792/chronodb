@@ -276,7 +276,7 @@ fn scanner_validates_entire_page_before_emitting_spanning_record() {
 }
 
 #[test]
-fn scanner_visitor_error_on_spanning_record_cuts_orphan_head_page() {
+fn scanner_visitor_error_on_spanning_record_preserves_valid_pages() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("visitor_err_span.cdb");
     let engine = Engine::create(&path, no_prealloc_opts()).unwrap();
@@ -284,15 +284,19 @@ fn scanner_visitor_error_on_spanning_record_cuts_orphan_head_page() {
     engine.close(true).unwrap();
 
     let (db, _sb) = DbFile::open(&path).unwrap();
-    let report = scan_and_validate(&db, true, |_view| {
+    let err = scan_and_validate(&db, true, |_view| {
         Err(ChronoError::CorruptRecord {
             offset: 0,
             reason: "injected".to_string(),
         })
     })
-    .unwrap();
-    assert_eq!(report.truncated_bytes, Some(2 * PAGE_SIZE_U64));
-    assert_eq!(fs::metadata(&path).unwrap().len(), PAGE_SIZE_U64);
+    .expect_err("visitor error must propagate without truncating valid spanning record");
+    assert!(
+        err.to_string().contains("injected"),
+        "expected original visitor error, got: {err}"
+    );
+    // Superblock + both valid pages of the spanning record stay intact.
+    assert_eq!(fs::metadata(&path).unwrap().len(), 3 * PAGE_SIZE_U64);
 }
 
 #[test]
@@ -399,4 +403,115 @@ fn scan_history_binary_search_returns_exact_window() {
         0
     );
     engine.close(true).unwrap();
+}
+
+#[test]
+fn strict_scan_rejects_sub_page_torn_tail() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("subpage_tail.cdb");
+    let engine = Engine::create(&path, no_prealloc_opts()).unwrap();
+    engine.append_at(E, 1_000, b"valid").unwrap();
+    engine.close(true).unwrap();
+
+    let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    f.write_all(&[0xABu8; 128]).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+
+    let (db, _sb) = DbFile::open(&path).unwrap();
+    let err = scan_and_validate(&db, false, |_view| Ok(()))
+        .expect_err("strict scan must reject sub-page torn tail");
+    assert!(
+        matches!(err, ChronoError::CorruptPage { .. }),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn writer_rejects_unknown_or_internal_record_flags() {
+    use chronodb::storage::record::REC_FLAG_CONTINUES_ON_NEXT_PAGE;
+    use chronodb::storage::writer::{PageWriter, StagedRecord};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad_flags.cdb");
+    let (db, _sb) = DbFile::create(&path, &Default::default()).unwrap();
+    let mut w = PageWriter::create_for(db, Default::default()).unwrap();
+
+    let mut rec = StagedRecord::new(E, 1_000, b"tiny");
+    rec.flags = REC_FLAG_CONTINUES_ON_NEXT_PAGE;
+    assert!(w.append(rec).is_err());
+
+    rec.flags = 0x8000;
+    assert!(w.append(rec).is_err());
+}
+
+#[test]
+fn atomic_batch_never_exposes_partial_commit() {
+    use chronodb::engine::ring::Durability;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    for durability in [Durability::PerBatch, Durability::OnSync] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("atomic_batch.cdb");
+        let mut opts = no_prealloc_opts();
+        opts.channel.durability = durability;
+        let engine = Arc::new(Engine::create(&path, opts).unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_engine = Arc::clone(&engine);
+        let reader_done = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            let mut split_seen = 0u64;
+            while !reader_done.load(Ordering::Acquire) {
+                let b = reader_engine
+                    .get_latest(E + 1)
+                    .unwrap()
+                    .map(|r| r.payload().to_vec());
+                let a = reader_engine
+                    .get_latest(E)
+                    .unwrap()
+                    .map(|r| r.payload().to_vec());
+                // Read B before A: since the writer commits A then B atomically,
+                // seeing B=v implies A must be >= v (never None or older).
+                if let Some(bv) = b {
+                    if a.as_deref() < Some(bv.as_slice()) {
+                        split_seen += 1;
+                    }
+                }
+            }
+            split_seen
+        });
+
+        for i in 1..=200u64 {
+            let tag = i.to_be_bytes();
+            engine
+                .append_batch(&[(E, tag.as_slice()), (E + 1, tag.as_slice())])
+                .unwrap();
+        }
+        done.store(true, Ordering::Release);
+        let splits = reader.join().unwrap();
+        assert_eq!(
+            splits, 0,
+            "observed {splits} split batch states under {durability:?}"
+        );
+        Arc::try_unwrap(engine).ok().unwrap().close(true).unwrap();
+    }
+}
+
+#[test]
+fn chronoctl_tail_huge_count_does_not_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tail_huge.cdb");
+    let engine = Engine::create(&path, no_prealloc_opts()).unwrap();
+    engine.append_at(E, 1_000, b"hello").unwrap();
+    engine.close(true).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_chronoctl"))
+        .args(["tail", path.to_str().unwrap(), "999999999999"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "chronoctl tail failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
