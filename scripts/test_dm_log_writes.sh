@@ -59,7 +59,7 @@ fi
 
 DB_PATH="${MNT}/crash_test.cdb"
 dmsetup message "${DM_NAME}" 0 "mark pre_bench"
-"${REPO_ROOT}/target/release/chronodb" bench "${DB_PATH}" 1000
+"${REPO_ROOT}/target/release/chronodb" bench --file "${DB_PATH}" --records 1000
 sync
 dmsetup message "${DM_NAME}" 0 "mark post_bench"
 
