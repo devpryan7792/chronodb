@@ -1,28 +1,22 @@
-//! Sharded radix trie mapping `u128` entity ids to dense per-record index
-//! entries (kept under the type name [`SparseIndexEntry`] for API stability).
+//! Sharded concurrent hash index mapping `u128` entity ids to dense per-record
+//! index entries (kept under the type name [`SparseIndexEntry`] for API stability).
 //!
 //! Structure:
 //! * a SplitMix64 mix of the `u128` key selects one of 256 shards, each an
-//!   [`RwLock`]-protected root — sequential integers and UUIDv7 keys spread
-//!   uniformly across shards rather than colliding on shard 0/1;
-//! * below the shard, a radix node fans out per key byte (all 16 bytes,
-//!   levels `0..16`) with growing capacity stages (4 → 16 → 48 → 256);
-//! * a node reached after all 16 key bytes carries the entity's entry list.
-//!
-//! Entry lists are appended in LSN order and the engine's strictly
-//! monotonic timestamp discipline keeps them ordered by `timestamp_ns`, so
-//! as-of resolution is a `partition_point` binary search.
+//!   [`RwLock`]-protected `HashMap<u128, Vec<SparseIndexEntry>>` — sequential
+//!   integers and UUIDv7 keys spread uniformly across shards with O(1) lookup
+//!   and compact per-entity memory overhead (no uncompressed multi-level trie);
+//! * entry lists are appended in LSN order and the engine's strictly monotonic
+//!   timestamp discipline keeps them ordered by `timestamp_ns`, so as-of
+//!   resolution is a `partition_point` binary search.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 
-/// Key length in bytes: entity ids are `u128`.
-const KEY_BYTES: usize = 16;
-/// Shard count: one per possible top byte.
+/// Shard count (power of two for fast masking).
 const SHARDS: usize = 256;
-/// Fanout capacity stages of an adaptive node (ART node kinds).
-const FANOUT_STAGES: [usize; 4] = [4, 16, 48, 256];
 
 /// One record's position, keyed by its timestamp (SPEC §3.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,99 +29,12 @@ pub struct SparseIndexEntry {
     pub file_offset: u64,
 }
 
-/// Parallel sorted arrays node: `keys[i]` is the edge label to `kids[i]`.
-/// Capacity grows through [`FANOUT_STAGES`] exactly like an ART's node
-/// kinds, just without the fixed-size unions.
-struct Node {
-    keys: Vec<u8>,
-    kids: Vec<Node>,
-    /// Present once every key byte has been consumed: the entity's entries,
-    /// ascending by `timestamp_ns`.
-    entries: Option<Vec<SparseIndexEntry>>,
-    /// Current fanout stage capacity (`keys`/`kids` reserve headroom).
-    capacity: usize,
-}
-
-impl Node {
-    fn new() -> Self {
-        Self {
-            keys: Vec::new(),
-            kids: Vec::new(),
-            entries: None,
-            capacity: FANOUT_STAGES[0],
-        }
-    }
-
-    /// Grows the fanout to the next stage when the current one is full.
-    #[inline]
-    fn ensure_room(&mut self) {
-        if self.keys.len() < self.capacity {
-            return;
-        }
-        self.capacity = FANOUT_STAGES
-            .iter()
-            .copied()
-            .find(|&c| c > self.capacity)
-            .unwrap_or(FANOUT_STAGES[3]);
-        let additional = self.capacity.saturating_sub(self.keys.len());
-        self.keys.reserve_exact(additional);
-        self.kids.reserve_exact(additional);
-    }
-
-    #[inline]
-    fn byte_of(key: u128, level: usize) -> u8 {
-        debug_assert!(level < KEY_BYTES);
-        (key >> (8 * (KEY_BYTES - 1 - level))) as u8
-    }
-
-    /// Descends on `key`'s byte at `level`, inserting a fresh node when the
-    /// edge label is absent. Returns whether a terminal list was created.
-    fn insert(&mut self, key: u128, level: usize, entry: SparseIndexEntry) -> bool {
-        if level == KEY_BYTES {
-            match &mut self.entries {
-                Some(v) => {
-                    debug_assert!(
-                        v.last()
-                            .map_or(true, |e| e.timestamp_ns <= entry.timestamp_ns),
-                        "index entries must be inserted in ascending timestamp order"
-                    );
-                    v.push(entry);
-                    false
-                }
-                None => {
-                    self.entries = Some(vec![entry]);
-                    true
-                }
-            }
-        } else {
-            let b = Self::byte_of(key, level);
-            match self.keys.binary_search(&b) {
-                Ok(i) => self.kids[i].insert(key, level + 1, entry),
-                Err(i) => {
-                    self.ensure_room();
-                    self.keys.insert(i, b);
-                    self.kids.insert(i, Node::new());
-                    self.kids[i].insert(key, level + 1, entry)
-                }
-            }
-        }
-    }
-
-    fn lookup(&self, key: u128, level: usize) -> Option<&[SparseIndexEntry]> {
-        if level == KEY_BYTES {
-            return self.entries.as_deref();
-        }
-        let b = Self::byte_of(key, level);
-        match self.keys.binary_search(&b) {
-            Ok(i) => self.kids[i].lookup(key, level + 1),
-            Err(_) => None,
-        }
-    }
-}
+/// Per-shard map from entity id to timestamp-sorted index entries.
+type ShardMap = HashMap<u128, Vec<SparseIndexEntry>>;
 
 /// Concurrent sparse index: `entity_id -> [SparseIndexEntry]`.
 pub struct EntityIndex {
-    shards: Box<[RwLock<Option<Node>>]>,
+    shards: Box<[RwLock<ShardMap>]>,
     /// Distinct entities holding at least one entry.
     entities: AtomicU64,
     /// Total entries across all entities.
@@ -137,7 +44,7 @@ pub struct EntityIndex {
 impl EntityIndex {
     pub fn new() -> Self {
         let shards = (0..SHARDS)
-            .map(|_| RwLock::new(None))
+            .map(|_| RwLock::new(HashMap::new()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
@@ -163,12 +70,20 @@ impl EntityIndex {
     /// it); the writer thread is the only caller in production.
     pub fn insert(&self, entity_id: u128, entry: SparseIndexEntry) {
         let shard = Self::shard_of(entity_id);
-        let mut guard = self.shards[shard].write();
-        let root = guard.get_or_insert_with(Node::new);
-        // Traverse from level 0 because `shard_of` hashes the full 128-bit key
-        // rather than partitioning by top byte.
-        if root.insert(entity_id, 0, entry) {
-            self.entities.fetch_add(1, Ordering::Relaxed);
+        let mut map = self.shards[shard].write();
+        match map.get_mut(&entity_id) {
+            Some(v) => {
+                debug_assert!(
+                    v.last()
+                        .map_or(true, |e| e.timestamp_ns <= entry.timestamp_ns),
+                    "index entries must be inserted in ascending timestamp order"
+                );
+                v.push(entry);
+            }
+            None => {
+                map.insert(entity_id, vec![entry]);
+                self.entities.fetch_add(1, Ordering::Relaxed);
+            }
         }
         self.entries.fetch_add(1, Ordering::Relaxed);
     }
@@ -183,11 +98,8 @@ impl EntityIndex {
         f: impl FnOnce(Option<&[SparseIndexEntry]>) -> R,
     ) -> R {
         let shard = Self::shard_of(entity_id);
-        let guard = self.shards[shard].read();
-        match guard.as_ref() {
-            Some(root) => f(root.lookup(entity_id, 0)),
-            None => f(None),
-        }
+        let map = self.shards[shard].read();
+        f(map.get(&entity_id).map(Vec::as_slice))
     }
 
     /// Distinct indexed entities.
@@ -277,27 +189,24 @@ mod tests {
         assert_eq!(idx.entry_count(), 5);
     }
 
-    /// One node accumulates all 256 possible byte labels; its capacity must
-    /// walk the fanout stages 4 → 16 → 48 → 256.
+    /// Sharded hash index handles 256 keys sharing a prefix without creating
+    /// uncompressed trie nodes, keeping per-entity overhead compact.
     #[test]
-    fn fanout_grows_through_stages() {
-        let mut root = Node::new();
+    fn shared_prefix_keys_insert_and_lookup_cleanly() {
+        let idx = EntityIndex::new();
         let base: u128 = 0x0100_0000_0000_0000_0000_0000_0000_0000;
         for last in 0..=255u64 {
-            root.insert(base | last as u128, 0, entry(last, last + 1, 0));
+            idx.insert(base | last as u128, entry(last, last + 1, last * 64));
         }
-        fn walk(node: &Node) -> (usize, usize) {
-            let mut best = (node.capacity, node.keys.capacity());
-            for kid in &node.kids {
-                let sub = walk(kid);
-                best.0 = best.0.max(sub.0);
-                best.1 = best.1.max(sub.1);
-            }
-            best
+        assert_eq!(idx.entity_count(), 256);
+        assert_eq!(idx.entry_count(), 256);
+        for last in 0..=255u64 {
+            idx.lookup(base | last as u128, |entries| {
+                let slice = entries.expect("entity should exist");
+                assert_eq!(slice.len(), 1);
+                assert_eq!(slice[0].file_offset, last * 64);
+            });
         }
-        let (max_capacity, max_vec_cap) = walk(&root);
-        assert_eq!(max_capacity, 256);
-        assert_eq!(max_vec_cap, 256);
     }
 
     #[test]
